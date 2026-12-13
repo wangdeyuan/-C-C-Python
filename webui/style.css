@@ -114,10 +114,84 @@ input:focus, select:focus {
 .app-view {
   max-width: 1440px;
   margin: 0 auto;
-  padding: 16px 20px 40px;
+  /* 左侧 168px 留给固定侧栏，再加 20px 间隙 */
+  padding: 16px 20px 40px 188px;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+/* --------------------------- 左侧工作区导航 ---------------------------
+   固定定位但对齐 .app-view 的左边缘（宽屏居中时用 max() 补偿），
+   这样侧栏和内容区始终是一整块，不会飘在窗口最左边。 */
+.sidebar {
+  position: fixed;
+  left: max(0px, calc((100vw - 1440px) / 2));
+  top: 0;
+  bottom: 0;
+  width: 168px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 20px 12px;
+  background: var(--bg-soft);
+  border-right: 1px solid var(--line);
+}
+.sidebar-title {
+  padding: 0 10px 10px;
+  font-size: 11px;
+  letter-spacing: 1px;
+  color: var(--text-mute);
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--text-dim);
+  border: 1px solid transparent;
+}
+.nav-item.active {
+  color: var(--text);
+  background: rgba(76, 141, 255, .14);
+  border-color: rgba(76, 141, 255, .3);
+}
+.nav-dot {
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: var(--text-mute);
+  flex: 0 0 auto;
+}
+.nav-item.active .nav-dot { background: var(--accent); }
+.sidebar-note {
+  margin: auto 4px 0;
+  padding: 10px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--text-mute);
+}
+.sidebar-note code { font-size: 10px; }
+
+@media (max-width: 900px) {
+  /* 窄屏收成顶部一条横向导航，不再挤占内容宽度 */
+  .sidebar {
+    position: static;
+    width: auto;
+    height: auto;
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+  .sidebar-title, .sidebar-note { display: none; }
+  .app-view { padding-left: 20px; }
 }
 
 .topbar {

@@ -667,7 +667,7 @@ mysql://solgrid:<密码>@127.0.0.1:3306/solgrid
 
 | 模式 | 入口 | 读 DSN | 落库 | 数据去向 |
 |---|---|---|---|---|
-| 回测 `backtest` | `/api/backtest` → `run_backtest()` → `backtest.py` | 否 | **不写** | `data/bt_*.csv`、`results/bt_*/metrics.csv` + `trades_*.csv` |
+| 回测 `backtest` | `/api/backtest` → `run_backtest()` → `backtest.py` | 否 | **不写** | `data/K_bt_*.csv`、`results/K_bt_*/metrics.csv` + `trades_*.csv` |
 | 模拟盘 `sandbox-dry` / `dry-run` | `/api/control start` → `grid_single.py` | 是 | **写** | 6 张 `sg_*` 表 + 并行本地 `state/*.jsonl` |
 | 实盘 `live` | 同上 | 是 | **写** | 同上 |
 
@@ -707,6 +707,18 @@ tmux new-session -d -s dash -c /home/winer/solgrid \
 ③ 库或账号没先建；④ `.venv` 缺 `pymysql` / `cryptography`
 （后者影响 MySQL 8 默认的 `caching_sha2_password`）；⑤ 正处于 60s 熔断窗口。
 `aggregate` 全是 `None` 不是故障，就是 `db.enabled=false` 的预期表现。
+
+**工作区文件前缀**（对应控制台左侧导航「测试网 / 主网 / K线回测」）
+
+| 工作区 | 模式 | 前缀 | 涉及文件 |
+|---|---|---|---|
+| 测试网 | `sandbox-*` | `test_` | `state/test_dashboard_profile.json`、`test_dash_*.json` 及其 `.trades.jsonl` |
+| 主网 | `main-*` | 无 | 沿用 `dashboard_profile.json`、`dash_*.json` |
+| K 线回测 | `backtest` | `K_` | `state/K_dashboard_profile.json`、`data/K_bt_*.csv`、`results/K_bt_*/` |
+
+前缀由 `workspace_prefix(mode)` 判定，不依赖前端导航点击状态；`_detect_profile_path()`
+启动时取三份 profile 里最近修改的那份作为当前工作区。首次切到新前缀时会用当前参数
+初始化一份，并把旧状态文件与账本**复制**过去（旧文件保留，不删除），所以升级不会丢账本。
 
 ### systemd 托管
 

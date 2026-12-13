@@ -38,6 +38,16 @@
 <!-- ===================== 主界面 ===================== -->
 <main id="app-view" class="app-view hidden">
 
+  <!-- 左侧工作区导航：先做静态视觉，暂不接点击逻辑。
+       三个入口对应三套文件命名：测试网 test_、主网无前缀、K 线回测 K_。 -->
+  <nav class="sidebar" aria-label="工作区导航">
+    <div class="sidebar-title">工作区</div>
+    <div class="nav-item active"><span class="nav-dot"></span>测试网</div>
+    <div class="nav-item"><span class="nav-dot"></span>主网</div>
+    <div class="nav-item"><span class="nav-dot"></span>K线回测</div>
+    <p class="sidebar-note">测试网配置 <code>test_</code> 开头<br>回测配置与数据 <code>K_</code> 开头</p>
+  </nav>
+
   <header class="topbar">
     <div class="brand">
       <span class="dot" id="run-dot"></span>

@@ -6,7 +6,7 @@ backtest_runner.py — 页面「历史 K 线回测」的执行器
 做三件事，按顺序：
     1) 用 ccxt 从交易所拉一段历史 K 线（自动分页，单次上限 1000 根）
     2) 落成 CSV（timestamp,open,high,low,close,volume）
-    3) 调 backtest.py 跑同一套策略，读回 results/bt_*/metrics.csv
+    3) 调 backtest.py 跑同一套策略，读回 results/K_bt_*/metrics.csv
 
 为什么单独一个文件：
     拉数据要 import ccxt（重依赖），而控制台在纯观测场景下不该被它绑架。
@@ -185,12 +185,14 @@ def run_backtest(root: str, prof: Dict[str, Any], timeout: int = 240) -> Dict[st
         raise RuntimeError(f"只拿到 {len(rows)} 根 K 线，样本太少，无法回测")
 
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    csv_name = f"bt_{_slug(symbol)}_{timeframe}_{stamp}.csv"
+    # K_ 前缀：回测的 K 线 CSV 与结果目录归入「K线回测」工作区，
+    # 和实盘/测试网产生的数据文件从名字上就分开，不会被误当成行情输入。
+    csv_name = f"K_bt_{_slug(symbol)}_{timeframe}_{stamp}.csv"
     csv_path = os.path.join(root, "data", csv_name)
     os.makedirs(os.path.dirname(csv_path), exist_ok=True)
     write_klines_csv(csv_path, rows)
 
-    out_dir = os.path.join(root, "results", f"bt_{_slug(symbol)}_{timeframe}_{stamp}")
+    out_dir = os.path.join(root, "results", f"K_bt_{_slug(symbol)}_{timeframe}_{stamp}")
     # 现货只能做多；合约两个方向都跑，这样「做多做空哪个更合适」有对比。
     direction = "long" if is_spot else "both"
     cmd = [

@@ -60,6 +60,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -111,6 +112,23 @@ MODES = {
 # 只是拿历史 K 线把同一套策略跑一遍。所以不塞进 MODES——
 # 否则 start() 里到处都要判断「这个模式起不起进程」，越写越乱。
 MODE_BACKTEST = "backtest"
+
+# 工作区文件前缀：左侧导航的三个入口对应三套文件，互不串账。
+#   测试网（sandbox-*）-> test_  : profile、状态文件、成交账本
+#   K 线回测（backtest）-> K_    : profile、K 线 CSV、回测结果目录
+#   主网（main-*）      -> 无前缀: 沿用原来的命名
+# 前缀只在「模式」上判定，不依赖前端导航的点击状态，所以静态侧栏也能生效。
+WORKSPACE_PREFIX = {"sandbox": "test_", "backtest": "K_"}
+
+
+def workspace_prefix(mode: Any) -> str:
+    m = str(mode or "")
+    if m.startswith("sandbox"):
+        return WORKSPACE_PREFIX["sandbox"]
+    if m == MODE_BACKTEST:
+        return WORKSPACE_PREFIX["backtest"]
+    return ""
+
 
 # 页面允许的回测周期与币种。做成白名单而不是自由输入：
 # 周期写错（比如 "60m"）时交易所会回一个含糊的 400，用户根本不知道错在哪；
@@ -573,13 +591,15 @@ class BotController:
         self.log_dir = os.path.abspath(log_dir)
         os.makedirs(self.state_dir, exist_ok=True)
         os.makedirs(self.log_dir, exist_ok=True)
-        self.profile_path = os.path.join(self.state_dir, "dashboard_profile.json")
         self.pid_path = os.path.join(self.state_dir, "dashboard_bot.json")
         self.proc: Optional[subprocess.Popen] = None
         self.started_at: Optional[float] = None
         self._child_log = ""
         self._levels_cache: Dict[Tuple[Any, ...], List[float]] = {}
+        # profile 可能散落在三套前缀里，取最近改过的那份作为当前工作区。
+        self.profile_path = self._detect_profile_path()
         self.profile = self._load_profile()
+        self._sync_profile_path()
 
         # ---- 多币种并发 ----
         # 管理器是一个独立进程（multi_grid.py），它再拉起 N 个策略子进程。
@@ -592,7 +612,60 @@ class BotController:
         # MySQL DSN：命令行 > 环境变量。存密码的优先级设计见 storage.py。
         self.mysql_dsn = (mysql_dsn or os.getenv("SOLGRID_MYSQL_DSN", "") or "").strip()
 
-    # -- 参数 --
+    # -- 工作区 / 参数 --
+    def _detect_profile_path(self) -> str:
+        """从三套前缀里挑最近修改的 profile 作为当前工作区。
+
+        这样做的原因：侧栏目前是静态的，没有「切换工作区」的接口。
+        用户改了哪份配置，哪份就是当前工作区；比另设一个状态文件简单，
+        也不会出现「页面显示测试网、实际读主网配置」的两套真相。
+        """
+        best: Optional[Tuple[float, str]] = None
+        for prefix in ("", "test_", "K_"):
+            path = os.path.join(self.state_dir, prefix + "dashboard_profile.json")
+            if not os.path.isfile(path):
+                continue
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if best is None or mtime > best[0]:
+                best = (mtime, path)
+        return best[1] if best else os.path.join(self.state_dir, "dashboard_profile.json")
+
+    def _sync_profile_path(self) -> None:
+        """把 profile_path 切到当前模式对应的前缀文件；目标不存在时初始化一份。
+
+        切到新工作区时直接写当前参数，而不是复制另一套前缀的文件——
+        两套模式的格宽/档数常常差很多，复制过来等于把错误参数带进新环境。
+        """
+        target = os.path.join(
+            self.state_dir, workspace_prefix(self.profile.get("mode")) + "dashboard_profile.json")
+        if target != self.profile_path and not os.path.isfile(target):
+            write_json_atomic(target, self.profile)
+        self.profile_path = target
+
+    def _persist_profile(self) -> None:
+        """统一落盘入口：前缀随 mode 变化，避免某个调用点漏改路径。"""
+        self._sync_profile_path()
+        write_json_atomic(self.profile_path, self.profile)
+
+    @staticmethod
+    def _migrate_state(legacy: str, target: str) -> None:
+        """首次用新前缀时，把旧状态文件和成交账本复制过去（旧文件保留）。
+
+        只复制、不删除：万一前缀规则判断错了，旧账本还在，随时能退回去。
+        """
+        if legacy == target or os.path.isfile(target):
+            return
+        for suffix in ("", ".trades.jsonl"):
+            src, dst = legacy + suffix, target + suffix
+            if os.path.isfile(src) and not os.path.isfile(dst):
+                try:
+                    shutil.copy2(src, dst)
+                except OSError:
+                    pass
+
     def _load_profile(self) -> Dict[str, Any]:
         saved = read_json(self.profile_path)
         prof = dict(DEFAULT_PROFILE)
@@ -630,7 +703,7 @@ class BotController:
         """
         clean = self._validate(patch, partial=True)
         self.profile.update(clean)
-        write_json_atomic(self.profile_path, self.profile)
+        self._persist_profile()
         return self.profile
 
     def _validate(self, raw: Dict[str, Any], partial: bool = False) -> Dict[str, Any]:
@@ -753,7 +826,12 @@ class BotController:
         sym = (symbol or self.profile.get("symbol") or "SOL/USDT:USDT")
         slug = re.sub(r"[^A-Za-z0-9]", "", sym) or "SYM"
         suffix = "_sandbox" if sandbox else ""
-        return os.path.join(self.state_dir, f"dash_{slug}_{direction}{suffix}.json")
+        name = f"dash_{slug}_{direction}{suffix}.json"
+        legacy = os.path.join(self.state_dir, name)
+        prefix = WORKSPACE_PREFIX["sandbox"] if sandbox else ""
+        target = os.path.join(self.state_dir, prefix + name)
+        self._migrate_state(legacy, target)
+        return target
 
     @staticmethod
     def _read_since(path: str, offset: int, max_bytes: int = 16 * 1024) -> List[str]:
@@ -828,7 +906,7 @@ class BotController:
             raise ApiError(gate, 400)
 
         self.profile.update(prof)
-        write_json_atomic(self.profile_path, self.profile)
+        self._persist_profile()
 
         mode = mode_of(prof)
         state_file = self.state_file(prof["direction"], mode["sandbox"], prof["symbol"])
@@ -1023,7 +1101,7 @@ class BotController:
         """
         prof = self._validate(raw, partial=True)
         self.profile.update(prof)
-        write_json_atomic(self.profile_path, self.profile)
+        self._persist_profile()
 
         st = self.status()
         if st["running"]:
@@ -1090,7 +1168,7 @@ class BotController:
         """跑一次历史 K 线回测。耗时可能几十秒，所以接口是同步但前端要转圈。"""
         prof = self._validate(raw, partial=True)
         self.profile.update(prof)
-        write_json_atomic(self.profile_path, self.profile)
+        self._persist_profile()
 
         # 延迟导入：只有真的点回测时才需要 ccxt
         from backtest_runner import run_backtest as _run
@@ -1160,7 +1238,7 @@ class BotController:
             raise ApiError(gate, 400)
 
         self.profile.update(prof)
-        write_json_atomic(self.profile_path, self.profile)
+        self._persist_profile()
         mode = mode_of(prof)
 
         cmd = [
