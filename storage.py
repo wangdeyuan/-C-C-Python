@@ -726,6 +726,20 @@ class MySQLReader:
         mark_stale(rows)
         return rows[0] if rows else None
 
+    def positions(self, instance_id: int) -> List[Dict[str, Any]]:
+        """某个实例当前持仓的档位明细（按档号升序）。
+
+        控制台「网格档位」下拉选中一个实例后用它标出哪些档有仓；
+        档位价格由调用方按实例的 base_price / grid_pct 复刻，
+        这里只负责给「持仓事实」，不重复生成整条 ladder。
+        """
+        p = self.prefix
+        return self._query(
+            f"SELECT `level_idx`,`qty`,`entry_price`,`notional`,`fee` "
+            f"FROM `{p}position` WHERE `instance_id`=%s ORDER BY `level_idx`",
+            (int(instance_id),),
+        )
+
     def recent_trades(self, limit: int = 50, instance_id: Optional[int] = None,
                       symbol: Optional[str] = None) -> List[Dict[str, Any]]:
         p = self.prefix

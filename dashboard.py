@@ -91,6 +91,7 @@ LOGIN_DELAY_SEC = 0.4                # 失败后固定延迟，拖慢暴力破�
 TRADE_LIMIT = 60                     # 页面展示的成交笔数
 LOG_TAIL_LINES = 40                  # 页面展示的日志行数
 PRICE_REFRESH_SEC = 2.5              # 行情刷新间隔（公共接口，无密钥）
+TICKER_REFRESH_SEC = 20              # 五币行情横栏刷新间隔（现货+合约共 10 次 ticker 请求/轮）
 
 STATIC_TYPES = {
     "index.html": "text/html; charset=utf-8",
@@ -140,6 +141,8 @@ COIN_CHOICES = ("SOL", "BTC", "ETH", "HYPE", "BNB", "XRP", "DOGE", "ADA", "SUI",
 # 页面上每多一个币种，就是多一路真实持仓，白名单比自由输入安全得多。
 MULTI_COINS = ("SOL", "BTC", "ETH", "HYPE", "BNB")
 MULTI_MARKETS = ("swap", "spot")
+# 顶部行情横栏固定展示这五个币，与多币种白名单同源（改一处即可）
+TICKER_COINS = MULTI_COINS
 EXCHANGES = ("binance", "okx", "bybit", "gate", "kucoin")
 
 # 页面默认参数。刻意「保守到不像话」：
@@ -1552,6 +1555,110 @@ class PriceFeed:
             self._stop.wait(PRICE_REFRESH_SEC)
 
 
+class TickerBoard:
+    """顶部五币行情横栏。
+
+    和 PriceFeed 分开的理由：PriceFeed 每 2.5 秒只取「当前标的」一个价，
+    横栏要 5 个价，不能把 5 次请求塞进页面每 2 秒一次的 /api/state 里
+    （限频 + 每次 GET 卡几秒）。这里单独一个后台线程按 TICKER_REFRESH_SEC
+    秒取一轮，
+    GET /api/tickers 只读内存快照，代价是一个常数。
+
+    现货 / 合约两套行情一次抓齐存在内存里，页面上方点「现货」「合约」只是
+    切本地视图，不需要重新请求交易所，也不用等下一轮刷新。
+    """
+
+    def __init__(self, exchange: str, sandbox: bool, proxy: str = ""):
+        self.exchange = exchange
+        self.sandbox = sandbox
+        self.proxy = proxy
+        self._ex = None
+        self._markets: Dict[str, List[Dict[str, Any]]] = {"spot": [], "swap": []}
+        self._rows: List[Dict[str, Any]] = []
+        self._ts = 0.0
+        self._error = ""
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="tickers", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def set_target(self, exchange: str, sandbox: bool, proxy: str = "") -> None:
+        """页面换了交易所/环境/代理就重建客户端，逻辑同 PriceFeed.set_target。"""
+        with self._lock:
+            if (exchange != self.exchange or sandbox != self.sandbox
+                    or proxy != self.proxy):
+                self.exchange, self.sandbox, self.proxy = exchange, sandbox, proxy
+                self._ex = None
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "markets": {k: list(v) for k, v in self._markets.items()},
+                "rows": list(self._rows),   # 兼容旧前端：合约优先的混合视图
+                "ts": self._ts,
+                "error": self._error,
+                "stale": bool(self._rows and time.time() - self._ts > 90),
+            }
+
+    def _client(self):
+        if self._ex is None:
+            from common import build_ccxt_client, load_markets_cached, market_type_of
+            anchor = TICKER_COINS[0] + "/USDT:USDT"
+            cfg = GridConfig(symbol=anchor, sandbox=self.sandbox,
+                             exchange=self.exchange, proxy=self.proxy,
+                             monitor_enabled=False, monitor_thread=False, log_dir="")
+            ex = build_ccxt_client(cfg)
+            load_markets_cached(ex, exchange_id=self.exchange, sandbox=self.sandbox,
+                                market_type=market_type_of(anchor))
+            self._ex = ex
+        return self._ex
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                ex = self._client()
+                markets: Dict[str, List[Dict[str, Any]]] = {"spot": [], "swap": []}
+                failed = []
+                # 现货与合约各取一份，互不做兜底：切换口径时展示的必须是真行情。
+                # 测试网有些市场取不到（例如 gate testnet 的 HYPE 现货会回
+                # INVALID_PARAM_VALUE），所以每个「币 × 市场」单独容错。
+                for coin in TICKER_COINS:
+                    for mkt, symbol in (("spot", coin + "/USDT"),
+                                        ("swap", coin + "/USDT:USDT")):
+                        if symbol not in ex.markets:
+                            continue
+                        try:
+                            ticker = ex.fetch_ticker(symbol)
+                        except Exception:
+                            failed.append(coin + "/" + mkt)
+                            continue
+                        last = float(ticker.get("last") or 0)
+                        pct = ticker.get("percentage")
+                        if pct is None:
+                            op = float(ticker.get("open") or 0)
+                            pct = ((last - op) / op * 100) if op else 0.0
+                        markets[mkt].append({"coin": coin, "symbol": symbol,
+                                             "market": mkt, "last": round(last, 6),
+                                             "pct": round(float(pct or 0), 3)})
+                # 兼容旧前端：rows 仍是「合约优先、现货兜底」的混合视图
+                by_coin = {r["coin"]: r for r in markets["spot"]}
+                by_coin.update({r["coin"]: r for r in markets["swap"]})
+                rows = [by_coin[c] for c in TICKER_COINS if c in by_coin]
+                with self._lock:
+                    self._markets, self._rows, self._ts = markets, rows, time.time()
+                    self._error = ("部分行情不可用：" + ",".join(failed)) if failed else ""
+            except Exception as exc:            # 网络抖动不能杀线程，保留上一轮数据
+                with self._lock:
+                    self._error = f"{type(exc).__name__}: {exc}"
+                    self._ex = None
+            self._stop.wait(TICKER_REFRESH_SEC)
+
+
 # ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
@@ -1703,11 +1810,24 @@ class Handler(BaseHTTPRequestHandler):
                 # 健康检查不鉴权，只返回存活事实，不泄漏任何账户信息
                 self._json({"ok": True})
             elif path == "/api/state":
-                self._require_session()
-                self._json({"ok": True, "data": self.ctx.snapshot()})
+                sess = self._require_session()
+                snap = self.ctx.snapshot()
+                # csrf 原本只在登录响应里下发；页面 F5 之后前端内存清空，
+                # 之后所有写操作都会 403。这里对已鉴权的会话补发一次，
+                # Cookie 是 SameSite=Strict + HttpOnly，跨站页面依然读不到。
+                snap["csrf"] = sess["csrf"]
+                self._json({"ok": True, "data": snap})
             elif path == "/api/multi":
                 self._require_session()
                 self._json({"ok": True, "data": self.ctx.multi()})
+            elif path == "/api/tickers":
+                # 五币行情横栏：只返回内存快照，不发网络请求；
+                # 交易所/环境跟着当前 profile 走，与子进程保持一致。
+                self._require_session()
+                prof = self.ctx.bot.profile
+                self.ctx.tickers.set_target(prof["exchange"], mode_of(prof)["sandbox"],
+                                            str(prof.get("proxy") or ""))
+                self._json({"ok": True, "data": self.ctx.tickers.snapshot()})
             elif path == "/api/fees":
                 # 页面用它显示「往返手续费 / 每笔净收益 / 安全倍数」。
                 # 唯一带查询参数的接口：交易所是用户在下拉里选的。
@@ -1877,6 +1997,10 @@ class App:
                               self.bot.profile["exchange"],
                               self.bot.profile["proxy"])
         self.feed.start()
+        self.tickers = TickerBoard(self.bot.profile["exchange"],
+                                   mode_of(self.bot.profile)["sandbox"],
+                                   self.bot.profile["proxy"])
+        self.tickers.start()
 
     def multi(self) -> Dict[str, Any]:
         """多币种面板：管理器状态 + 数据库里的实例汇总 + 最近成交。
@@ -1891,7 +2015,40 @@ class App:
         reader = MySQLReader(self.bot.mysql_dsn)
         rows = reader.summary(limit=60) if reader.enabled else []
         agg = reader.aggregate() if reader.enabled else {}
-        trades = reader.recent_trades(limit=25) if reader.enabled else []
+        trades = reader.recent_trades(limit=60) if reader.enabled else []
+
+        # 按实例的档位明细：前端「网格档位」下拉选中的是哪一路，就只画哪一路。
+        # 档位价格用实例启动时的 base_price / grid_pct 复刻（与 build_levels 同源），
+        # 持仓事实来自 sg_position；没有实例的实例键直接不生成，页面显示「无」。
+        ladders: Dict[str, Dict[str, Any]] = {}
+        if reader.enabled:
+            for r in rows:
+                try:
+                    iid = int(r["id"])
+                    held = {int(p["level_idx"]): p for p in reader.positions(iid)}
+                    base = float(r.get("base_price") or 0)
+                    pct = float(r.get("grid_pct") or 0)
+                    mx = int(r.get("max_levels") or 0)
+                    levels: List[float] = []
+                    if base > 0 and pct > 0:
+                        n = max(1, min(mx, 60))
+                        cfg = GridConfig(symbol=r["symbol"], direction=r["direction"],
+                                         base_price=base, grid_pct=pct,
+                                         grid_count_down=n, grid_count_up=n,
+                                         order_notional=float(r.get("order_notional") or 0),
+                                         max_open_levels=mx, monitor_enabled=False,
+                                         monitor_thread=False, log_dir="")
+                        levels = build_levels(cfg)
+                    ladders[str(iid)] = {
+                        "price": float(r.get("price") or 0),
+                        "rows": [
+                            {"i": i, "price": round(p, 6), "held": i in held,
+                             "entry": round(float(held[i]["entry_price"]), 6) if i in held else None}
+                            for i, p in enumerate(levels)
+                        ],
+                    }
+                except Exception:
+                    continue        # 单个实例参数异常不该让整个面板 500
         return {
             "manager": {k: v for k, v in st.items() if k != "instances"},
             "db": {
@@ -1902,6 +2059,7 @@ class App:
             "instances": jsonable(rows),
             "aggregate": jsonable(agg),
             "trades": jsonable(trades),
+            "ladders": jsonable(ladders),
             "expected": len([c for c in self.bot.profile["multi_symbols"].split(",") if c])
                         * len([m for m in self.bot.profile["multi_markets"].split(",") if m]),
         }

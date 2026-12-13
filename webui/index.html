@@ -12,7 +12,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
-  <title>SOL 网格控制台</title>
+  <title>网格控制台</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -20,7 +20,7 @@
 <!-- ===================== 登录 ===================== -->
 <section id="login-view" class="login-view">
   <form id="login-form" class="login-card" autocomplete="on">
-    <h1>SOL 网格控制台</h1>
+    <h1>网格控制台</h1>
     <p class="muted">该页面可以启停真实交易，请先验证身份。</p>
     <label class="field">
       <span>访问密码</span>
@@ -38,20 +38,22 @@
 <!-- ===================== 主界面 ===================== -->
 <main id="app-view" class="app-view hidden">
 
-  <!-- 左侧工作区导航：先做静态视觉，暂不接点击逻辑。
-       三个入口对应三套文件命名：测试网 test_、主网无前缀、K 线回测 K_。 -->
+  <!-- 左侧工作区导航：点击会切换「运行控制 → 模式」下拉并自动保存 profile，
+       后端按 mode 选用不同的文件前缀（测试网 test_、主网无前缀、K 线回测 K_）。
+       data-mode 是落到的默认模式，data-workspace 用于高亮匹配。
+       模式下拉的选项会按这个工作区过滤，只留该环境下的模拟盘/实盘。 -->
   <nav class="sidebar" aria-label="工作区导航">
     <div class="sidebar-title">工作区</div>
-    <div class="nav-item active"><span class="nav-dot"></span>测试网</div>
-    <div class="nav-item"><span class="nav-dot"></span>主网</div>
-    <div class="nav-item"><span class="nav-dot"></span>K线回测</div>
+    <div class="nav-item active" role="button" tabindex="0" data-workspace="testnet" data-mode="sandbox-dry"><span class="nav-dot"></span>测试网</div>
+    <div class="nav-item" role="button" tabindex="0" data-workspace="main" data-mode="main-dry"><span class="nav-dot"></span>主网</div>
+    <div class="nav-item" role="button" tabindex="0" data-workspace="backtest" data-mode="backtest"><span class="nav-dot"></span>K线回测</div>
     <p class="sidebar-note">测试网配置 <code>test_</code> 开头<br>回测配置与数据 <code>K_</code> 开头</p>
   </nav>
 
   <header class="topbar">
     <div class="brand">
       <span class="dot" id="run-dot"></span>
-      <strong>SOL 网格</strong>
+      <strong>网格控制台</strong>
       <span class="badge" id="mode-badge">—</span>
       <span class="badge ghost" id="run-badge">—</span>
     </div>
@@ -61,55 +63,103 @@
     </div>
   </header>
 
-  <!-- 价格条 -->
-  <section class="price-strip">
-    <div class="price-main">
-      <span class="label" id="coin-label">最新价</span>
-      <span class="price" id="price">—</span>
-      <span class="chg" id="price-chg">—</span>
+  <!-- 两个市场 tips：同时是「现货 / 合约」行情口径的切换按钮。
+       点击任一张卡（或下方行情栏的分段按钮）会切第一横栏的行情，
+       数据来自 /api/tickers 里已缓存的现货与合约两套快照，不等刷新。 -->
+  <section class="tips" aria-label="市场切换">
+    <div class="tip tip-spot" id="tip-spot" role="button" tabindex="0"
+         aria-pressed="false" data-ticker-market="spot">
+      <div class="tip-head">
+        <span class="tip-name">现货 · SPOT</span>
+        <span class="badge ghost" id="tip-spot-state">—</span>
+      </div>
+      <p class="tip-body">只能做多、无杠杆、1:1 全额成交；taker 费率高于合约，格宽门槛更厚（默认 0.15% 会被拒绝启动）。</p>
+      <p class="tip-hint">点击切换上方行情为现货口径</p>
     </div>
-    <div class="price-meta">
-      <div><span class="label">网格基准</span><b id="base-price">—</b></div>
-      <div><span class="label">价格区间</span><b id="range">—</b></div>
-      <div><span class="label">格宽 / 档数</span><b id="grid-meta">—</b></div>
-      <div><span class="label">行情时间</span><b id="price-time">—</b></div>
+    <div class="tip tip-swap active" id="tip-swap" role="button" tabindex="0"
+         aria-pressed="true" data-ticker-market="swap">
+      <div class="tip-head">
+        <span class="tip-name">合约 · SWAP</span>
+        <span class="badge ghost" id="tip-swap-state">—</span>
+      </div>
+      <p class="tip-body">U 本位永续，可做多/做空、可设杠杆；费率低，格宽 ≥ 0.15% 即可覆盖双边手续费。</p>
+      <p class="tip-hint">点击切换上方行情为合约口径</p>
     </div>
   </section>
 
-  <!-- 指标卡 -->
-  <section class="cards">
-    <div class="card"><span class="label">合计盈亏</span><b id="k-total" class="big num">—</b><span class="sub" id="k-total-pct">—</span></div>
-    <div class="card"><span class="label">已实现</span><b id="k-realized" class="num">—</b><span class="sub">已扣双边手续费</span></div>
-    <div class="card"><span class="label">浮动盈亏</span><b id="k-unreal" class="num">—</b><span class="sub" id="k-cost">成本 —</span></div>
-    <div class="card"><span class="label">手续费</span><b id="k-fees" class="num">—</b><span class="sub" id="k-trades">成交 — 笔</span></div>
-    <div class="card"><span class="label">持仓档数</span><b id="k-levels" class="num">—</b><span class="sub" id="k-exposure">敞口 —</span></div>
-    <div class="card"><span class="label">去化率（平/开）</span><b id="k-ratio" class="num">—</b><span class="sub" id="k-counts">开 0 / 平 0</span></div>
+  <!-- 第一横栏：五种币当前行情，按上方选中的现货/合约口径展示 -->
+  <section class="ticker-strip" aria-label="五种币当前行情">
+    <div class="strip-head">
+      <strong>五种币当前行情 · <span id="ticker-market-label">合约</span></strong>
+      <div class="ticker-tabs" id="ticker-tabs" role="group" aria-label="行情市场切换">
+        <button class="ticker-tab" type="button" data-ticker-market="spot" aria-pressed="false">现货</button>
+        <button class="ticker-tab active" type="button" data-ticker-market="swap" aria-pressed="true">合约</button>
+      </div>
+      <span class="muted small" id="ticker-time">加载中…</span>
+    </div>
+    <div class="ticker-row" id="ticker-row">
+      <span class="muted small">行情加载中…</span>
+    </div>
+    <div class="strip-meta" id="price-meta">
+      <span>当前标的 <b id="coin-label">—</b></span>
+      <span>最新价 <b id="price">—</b></span>
+      <span>较基准 <b id="price-chg">—</b></span>
+      <span>网格基准 <b id="base-price">—</b></span>
+      <span>价格区间 <b id="range">—</b></span>
+      <span>格宽 / 档数 <b id="grid-meta">—</b></span>
+      <span>行情时间 <b id="price-time">—</b></span>
+    </div>
   </section>
 
-  <!-- 主体三栏 -->
+  <!-- 第二栏：现货 / 合约账户盈亏状况 -->
+  <section class="pnl-strip single" id="pnl-strip" aria-label="账户盈亏状况">
+    <div class="pnl-box" id="pnl-spot">
+      <div class="pnl-head"><strong>现货账户盈亏</strong><span class="muted small" id="pnl-spot-meta">—</span></div>
+      <div class="pnl-items">
+        <div><span class="label">已实现</span><b id="pnl-spot-real" class="num">—</b></div>
+        <div><span class="label">浮动</span><b id="pnl-spot-unreal" class="num">—</b></div>
+        <div><span class="label">合计</span><b id="pnl-spot-net" class="big num">—</b></div>
+        <div><span class="label">持仓 / 平仓</span><b id="pnl-spot-counts" class="num">—</b></div>
+      </div>
+    </div>
+    <div class="pnl-box" id="pnl-swap">
+      <div class="pnl-head"><strong>合约账户盈亏</strong><span class="muted small" id="pnl-swap-meta">—</span></div>
+      <div class="pnl-items">
+        <div><span class="label">已实现</span><b id="pnl-swap-real" class="num">—</b></div>
+        <div><span class="label">浮动</span><b id="pnl-swap-unreal" class="num">—</b></div>
+        <div><span class="label">合计</span><b id="pnl-swap-net" class="big num">—</b></div>
+        <div><span class="label">持仓 / 平仓</span><b id="pnl-swap-counts" class="num">—</b></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 主体三栏：运行实例 / 网格档位 / 成交记录 -->
   <section class="panels">
     <div class="panel">
       <div class="panel-head">
-        <h2>当前持仓</h2>
-        <span class="muted small" id="pos-count">0 档</span>
+        <h2>运行实例</h2>
+        <span class="muted small" id="instance-hint">—</span>
       </div>
       <div class="scroll">
-        <table class="tbl">
-          <thead><tr><th>档位</th><th class="r">开仓价</th><th class="r">数量</th><th class="r">浮动</th></tr></thead>
-          <tbody id="pos-body"><tr><td colspan="4" class="empty">暂无持仓</td></tr></tbody>
-        </table>
+        <div class="instance-list" id="instance-list">
+          <p class="empty-text">无</p>
+        </div>
       </div>
     </div>
 
     <div class="panel">
       <div class="panel-head">
         <h2>网格档位</h2>
-        <span class="muted small" id="grid-hint">按当前价预览</span>
+        <span class="muted small" id="grid-hint">—</span>
       </div>
+      <label class="picker">
+        <span>选择实例</span>
+        <select id="sel-grid-instance"><option value="">无</option></select>
+      </label>
       <div class="scroll tall">
         <table class="tbl ladder">
           <thead><tr><th>档</th><th class="r">价格</th><th class="r">状态</th></tr></thead>
-          <tbody id="grid-body"><tr><td colspan="3" class="empty">等待行情…</td></tr></tbody>
+          <tbody id="grid-body"><tr><td colspan="3" class="empty">无</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -117,12 +167,16 @@
     <div class="panel">
       <div class="panel-head">
         <h2>成交记录</h2>
-        <span class="muted small" id="trade-hint">最近 60 笔</span>
+        <span class="muted small" id="trade-hint">—</span>
       </div>
+      <label class="picker">
+        <span>选择实例</span>
+        <select id="sel-trade-instance"><option value="">无</option></select>
+      </label>
       <div class="scroll tall">
         <table class="tbl">
           <thead><tr><th>时间</th><th>动作</th><th class="r">开仓价</th><th class="r">成交价</th><th class="r">数量</th><th class="r">净利</th></tr></thead>
-          <tbody id="trade-body"><tr><td colspan="6" class="empty">暂无成交</td></tr></tbody>
+          <tbody id="trade-body"><tr><td colspan="6" class="empty">无</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -132,12 +186,15 @@
   <section class="panel control">
     <div class="panel-head">
       <h2>运行控制</h2>
+      <span class="badge" id="scope-badge">—</span>
       <span class="muted small" id="run-hint">未运行</span>
     </div>
     <p class="muted small tp-status" id="tp-status"></p>
 
     <form id="ctl-form" class="ctl-grid">
-      <label class="field">
+      <!-- 市场由上方「现货 / 合约」切换统一决定，这里不再给第二个入口；
+           保留隐藏的 select 只为让 readForm() 与费率门槛继续用同一套取值链路。 -->
+      <label class="field" id="field-market" hidden>
         <span>市场</span>
         <select id="f-market">
           <option value="swap">U 本位合约</option>
@@ -151,9 +208,10 @@
         <datalist id="coin-list">
           <option value="SOL"></option><option value="BTC"></option>
           <option value="ETH"></option><option value="BNB"></option>
-          <option value="XRP"></option><option value="DOGE"></option>
-          <option value="ADA"></option><option value="SUI"></option>
-          <option value="LTC"></option><option value="AVAX"></option>
+          <option value="HYPE"></option><option value="XRP"></option>
+          <option value="DOGE"></option><option value="ADA"></option>
+          <option value="SUI"></option><option value="LTC"></option>
+          <option value="AVAX"></option>
         </datalist>
       </label>
       <label class="field">
@@ -195,7 +253,7 @@
         <span>格宽 (%)</span>
         <input id="f-gridpct" type="number" min="0.01" max="20" step="0.01" value="0.15">
       </label>
-      <label class="field">
+      <label class="field" id="field-leverage">
         <span>杠杆</span>
         <input id="f-leverage" type="number" min="1" max="20" step="1" value="3">
       </label>
@@ -222,9 +280,7 @@
       </label>
     </form>
 
-    <!-- 这一行是策略的「成本真相」：往返手续费、每格净赚、安全倍数。
-         单独占一整行而不是塞进「格宽」标签里——五列布局下单列只有 ~260px，
-         这段话必然折成两行并压到下一行的「止损」上。 -->
+    <!-- 这一行是策略的「成本真相」：往返手续费、每格净赚、安全倍数。 -->
     <p class="fee-line" id="fee-hint">—</p>
 
     <div class="ctl-actions">
@@ -238,65 +294,16 @@
     </div>
   </section>
 
-  <!-- 多币种并发（MySQL） -->
-  <section class="panel" id="multi-panel">
-    <div class="panel-head">
-      <h2>多币种并发</h2>
-      <span class="muted small" id="multi-hint">未运行</span>
-    </div>
-
-    <div class="multi-grid">
-      <div class="field wide">
-        <span>币种（可多选）</span>
-        <div class="chips" id="m-coins">
-          <label class="chip"><input type="checkbox" value="SOL"><span>SOL</span></label>
-          <label class="chip"><input type="checkbox" value="BTC"><span>BTC</span></label>
-          <label class="chip"><input type="checkbox" value="ETH"><span>ETH</span></label>
-          <label class="chip"><input type="checkbox" value="HYPE"><span>HYPE</span></label>
-          <label class="chip"><input type="checkbox" value="BNB"><span>BNB</span></label>
-        </div>
-      </div>
-      <div class="field">
-        <span>市场（可多选）</span>
-        <div class="chips" id="m-markets">
-          <label class="chip"><input type="checkbox" value="swap"><span>合约</span></label>
-          <label class="chip"><input type="checkbox" value="spot"><span>现货</span></label>
-        </div>
-      </div>
-    </div>
-
-    <p class="muted small">
-      每一路都是独立子进程：独立状态文件、独立日志、独立的 MySQL 实例行。
-      参数沿用上方「运行控制」里的模式 / 格宽 / 单格金额 / 最大档数 / 杠杆 / 止损 / 分段止盈。
-      现货只能做多，做空时现货会被自动跳过。
-    </p>
-
-    <div class="ctl-actions">
-      <button class="btn primary" id="multi-start" type="button">启动并发实例</button>
-      <button class="btn danger" id="multi-stop" type="button">停止全部</button>
-      <span class="badge" id="multi-db">MySQL —</span>
-      <span class="muted small" id="multi-summary">—</span>
-    </div>
-
-    <div class="scroll multi-scroll">
-      <table class="tbl">
-        <thead><tr>
-          <th>实例</th><th>市场</th><th>方向</th><th>状态</th>
-          <th class="r">价格</th><th class="r">持仓</th>
-          <th class="r">已实现</th><th class="r">浮盈</th><th class="r">合计</th>
-          <th class="r">平仓</th><th>心跳</th>
-        </tr></thead>
-        <tbody id="multi-body"><tr><td colspan="11" class="empty">还没有实例数据</td></tr></tbody>
-      </table>
-    </div>
-  </section>
-
   <!-- 回测结果（模式=历史K线回测时显示） -->
   <section class="panel hidden" id="bt-panel">
     <div class="panel-head">
       <h2>历史 K 线回测</h2>
       <span class="muted small" id="bt-hint">从交易所实时拉取 K 线，用当前网格参数跑一遍</span>
     </div>
+
+    <p class="bt-range-hint" id="bt-range-hint">
+      请先选择回测时间段：在下方「K 线周期」和「K 线根数」里指定，例如 1 天 × 500 根 ≈ 覆盖最近 500 天。
+    </p>
 
     <form id="bt-form" class="bt-grid">
       <label class="field">
@@ -343,7 +350,7 @@
   </section>
 
   <footer class="foot muted small">
-    行情来自交易所公共接口；页面上所有数字均读自本地状态文件与成交账本，刷新间隔 2 秒。
+    行情来自交易所公共接口；页面数字读自本地状态文件、成交账本与 MySQL 实例表，刷新间隔 2 秒。
   </footer>
 </main>
 

@@ -14,19 +14,28 @@
     running: false,
     editing: false,
     busy: false,
-    // 格宽是否覆盖得住手续费。false 时启动按钮禁用——
-    // 让「每格必赔」的配置根本点不下去，而不是等子进程拒绝了再解释。
+    // 格宽是否覆盖得住手续费。false 时启动按钮禁用
     feeOk: true,
     fees: null,
     feeError: "",
-    period: 2000
+    period: 2000,
+    // 页面看板数据：实例列表、按实例档位、DB 成交、当前的 /api/state 快照
+    instances: [],
+    ladders: {},
+    multiTrades: [],
+    stateData: null,
+    lastMode: "",
+    // 整页口径：spot / swap。行情、盈亏、运行控制、三栏实例都按它过滤；
+    // 两套行情快照与 /api/multi 数据都缓存下来，切换零延迟、不发请求。
+    market: "swap",
+    tickers: {},
+    multi: {}
   };
 
   var $ = function (id) { return document.getElementById(id); };
 
   /* ----------------------------- 基础工具 ----------------------------- */
 
-  // 统一的接口调用：所有请求都带 same-origin 凭据，POST 自动带 CSRF 头
   function api(path, options) {
     options = options || {};
     var init = {
@@ -86,8 +95,8 @@
     if (el) { el.textContent = text; }
   }
 
-  function clearRows(tbody) {
-    while (tbody.firstChild) { tbody.removeChild(tbody.firstChild); }
+  function clearRows(node) {
+    while (node.firstChild) { node.removeChild(node.firstChild); }
   }
 
   function emptyRow(tbody, cols, text) {
@@ -133,9 +142,10 @@
         $("password").value = "";
         showApp();
         state.feeError = "";
-        refresh();
-        startTimer();
-        loadFees();
+        // 必须等 refresh() 把 profile 回填完再取费率：
+        // 表单默认交易所是 binance，提前 loadFees() 会拿币安的失败结果
+        // 缓存住，之后选 gate 也一直显示「费率未取到」，格宽闸门形同虚设。
+        refresh().then(function () { startTimer(); loadFees(); });
       })
       .catch(function (err) { setText("login-error", err.message); })
       .then(function () { btn.disabled = false; });
@@ -147,7 +157,104 @@
       .then(function () { state.csrf = ""; showLogin(); });
   });
 
-  /* ----------------------------- 渲染 ----------------------------- */
+  /* ----------------------------- 模式与工作区 ----------------------------- */
+
+  // 侧栏工作区与运行模式是多对一：测试网含 sandbox-dry/sandbox-live，
+  // 主网含 main-dry/main-live，回测单独一个。模式下拉按工作区过滤，
+  // 避免「人在测试网、下拉里却能选主网实盘」这种手滑。
+  var MODE_OPTIONS = [
+    { value: "sandbox-dry", label: "测试网 · 模拟盘", workspace: "testnet" },
+    { value: "sandbox-live", label: "测试网 · 实盘", workspace: "testnet" },
+    { value: "main-dry", label: "主网 · 模拟盘", workspace: "main" },
+    { value: "main-live", label: "主网 · 实盘", workspace: "main" },
+    { value: "backtest", label: "历史 K 线回测", workspace: "backtest" }
+  ];
+  var MODE_DEFAULT = { testnet: "sandbox-dry", main: "main-dry", backtest: "backtest" };
+
+  function workspaceKey(mode) {
+    if (mode === "backtest") { return "backtest"; }
+    if (String(mode).indexOf("main-") === 0) { return "main"; }
+    return "testnet";   // sandbox-* 和未知模式一律按最保守的测试网处理
+  }
+
+  function filterModeOptions(workspace) {
+    var sel = $("f-mode");
+    if (!sel) { return; }
+    var allowed = MODE_OPTIONS.filter(function (o) { return o.workspace === workspace; });
+    var sig = allowed.map(function (o) { return o.value; }).join(",");
+    if (sel.dataset.sig === sig) { return; }   // 幂等，别每 2 秒重建一次 dropdown
+    var keep = sel.value;
+    clearRows(sel);
+    allowed.forEach(function (o) {
+      var op = document.createElement("option");
+      op.value = o.value;
+      op.textContent = o.label;
+      sel.appendChild(op);
+    });
+    sel.dataset.sig = sig;
+    sel.value = allowed.some(function (o) { return o.value === keep; })
+      ? keep : MODE_DEFAULT[workspace];
+  }
+
+  function applyWorkspaceUi() {
+    var key = workspaceKey($("f-mode").value);
+    filterModeOptions(key);
+    var items = document.querySelectorAll(".sidebar .nav-item");
+    for (var i = 0; i < items.length; i++) {
+      items[i].classList.toggle("active", items[i].dataset.workspace === key);
+    }
+  }
+
+  // 现货：隐藏杠杆（1:1 全额，填了也不会生效）、禁用做空
+  function applyMarketUi() {
+    var spot = $("f-market").value === "spot";
+    var lev = $("f-leverage");
+    if (lev) {
+      lev.disabled = spot || state.running;
+      lev.closest(".field").style.opacity = spot ? "0.45" : "1";
+    }
+    var opt = $("f-direction").querySelector('option[value="short"]');
+    if (opt) {
+      opt.disabled = spot;
+      opt.hidden = spot;   // 现货口径下连做空这个选项都不展示
+      if (spot && $("f-direction").value === "short") { $("f-direction").value = "long"; }
+    }
+  }
+
+  var TF_MINUTES = { "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440 };
+
+  // 回测时间段提醒：把「周期 × 根数」翻译成人看得懂的覆盖区间与大致起点。
+  function applyBtRangeHint() {
+    var tf = $("f-bttf").value;
+    var n = Number($("f-btlimit").value) || 0;
+    var mins = (TF_MINUTES[tf] || 60) * n;
+    var days = mins / 1440;
+    var span = days >= 1
+      ? (days.toFixed(0) + " 天（约 " + (days / 30).toFixed(1) + " 个月）")
+      : ((mins / 60).toFixed(0) + " 小时");
+    var from = new Date(Date.now() - mins * 60000);
+    setText("bt-range-hint",
+      "请选择回测时间段：当前为「" + tf + " × " + n + " 根」≈ 覆盖最近 " + span +
+      "，起点约 " + from.toLocaleDateString("zh-CN") +
+      "。改下面的「K 线周期 / K 线根数」即可调整，确认后再点「运行回测」。");
+  }
+
+  // 回测模式：不出「启动」，出「运行回测」，并展开回测面板
+  function applyModeUi() {
+    var bt = $("f-mode").value === "backtest";
+    $("bt-panel").classList.toggle("hidden", !bt);
+    $("bt-btn").hidden = !bt;
+    $("start-btn").hidden = bt;
+    $("stop-btn").hidden = bt && !state.running;
+    $("flatten-btn").disabled = bt;
+    $("ctl-note").textContent = bt
+      ? "回测不会启动交易进程、也不会下单；请先在下方选定 K 线周期与根数（时间段），再点「运行回测」。"
+      : "参数改动会自动保存，启动时生效。测试网实盘用的是假钱，可放心验证下单链路。";
+    if (bt) { applyBtRangeHint(); }
+    applyWorkspaceUi();
+  }
+
+  /* ----------------------------- 渲染：状态与行情 ----------------------------- */
 
   function renderRun(run, modeLabel) {
     var dot = $("run-dot");
@@ -160,15 +267,11 @@
       ? ("账本 " + run.state_file + (run.adopted ? "（由上次会话启动，已接管）" : ""))
       : "未运行 · 当前显示为上次运行的账本");
 
-    // 运行中禁用启动、启用停止；反之亦然
     state.running = !!run.running;
     $("start-btn").disabled = run.running || state.busy || !state.feeOk;
     $("stop-btn").disabled = !run.running || state.busy;
-    // 运行中不允许改参数：改了也不会生效，反而让人误以为已应用
     var fields = document.querySelectorAll("#ctl-form input, #ctl-form select");
     for (var i = 0; i < fields.length; i++) { fields[i].disabled = run.running; }
-    // 上面这轮会把「现货禁杠杆」「回测模式隐藏按钮」的状态一起覆盖掉，
-    // 所以再套一层界面规则，保证它们始终以「市场/模式」为准
     applyMarketUi();
     applyModeUi();
   }
@@ -185,84 +288,319 @@
   function renderPrice(price, grid) {
     var last = Number(price.last) || 0;
     setText("price", last ? fmtNum(last, 4) : "—");
-    setText("price-chg", last ? ("较基准 " + fmtSigned(price.vs_base_pct, 3) + "%") : "—");
-    $("price-chg").className = "chg " + pnlClass(price.vs_base_pct);
+    setText("price-chg", last ? (fmtSigned(price.vs_base_pct, 3) + "%") : "—");
+    $("price-chg").className = pnlClass(price.vs_base_pct);
     setText("base-price", fmtNum(grid.base_price, 4));
     setText("range", grid.count ? (fmtNum(grid.low, 4) + " ~ " + fmtNum(grid.high, 4)) : "—");
     setText("grid-meta", (grid.grid_pct * 100).toFixed(3) + "% / " + grid.count + " 档");
     setText("price-time", price.ts ? new Date(price.ts * 1000).toLocaleTimeString("zh-CN") : "—");
-    setText("grid-hint", grid.preview ? "按当前价预览（未运行）" : "实盘档位（启动时价格）");
-
     if (price.stale && price.error) {
-      setText("price-time", "行情异常：" + price.error.slice(0, 60));
+      setText("price-time", "行情异常：" + String(price.error).slice(0, 60));
     }
   }
 
-  function renderCards(account) {
-    setText("k-total", fmtSigned(account.total));
-    $("k-total").className = "big num " + pnlClass(account.total);
-    setText("k-total-pct", fmtSigned(account.pnl_on_capital) + "% / 最大占用");
-
-    setText("k-realized", fmtSigned(account.realized));
-    $("k-realized").className = "num " + pnlClass(account.realized);
-
-    setText("k-unreal", fmtSigned(account.unrealized));
-    $("k-unreal").className = "num " + pnlClass(account.unrealized);
-    setText("k-cost", "成本 " + fmtNum(account.cost) + " U");
-
-    setText("k-fees", fmtNum(account.fees, 4));
-    setText("k-trades", "成交 " + account.trades + " 笔");
-
-    setText("k-levels", account.open_levels + " / " + account.max_levels);
-    setText("k-exposure", "敞口 " + fmtNum(account.exposure) + " / " + fmtNum(account.max_exposure) + " U");
-
-    setText("k-ratio", account.open_count
-      ? (account.close_ratio * 100).toFixed(0) + "%" : "—");
-    setText("k-counts", "开 " + account.open_count + " / 平 " + account.close_count
-      + (account.stopped ? " · 已停机" : ""));
+  // 全页口径：两张 tips 卡与行情栏分段按钮共用同一个状态。
+  // 切口径会同步改运行控制的市场参数并保存 profile，所以运行中禁止切换，
+  // 避免「看到的口径」与「正在跑的进程」分叉。
+  function applyMarketScope() {
+    var mkt = state.market;
+    var spot = mkt === "spot";
+    var name = spot ? "现货" : "合约";
+    setText("ticker-market-label", name);
+    setText("scope-badge", "当前口径：" + name + "网格");
+    ["tip-spot", "tip-swap"].forEach(function (id) {
+      var el = $(id);
+      var on = el.dataset.tickerMarket === mkt;
+      el.classList.toggle("active", on);
+      el.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    var tabs = document.querySelectorAll("#ticker-tabs .ticker-tab");
+    for (var i = 0; i < tabs.length; i++) {
+      var onTab = tabs[i].dataset.tickerMarket === mkt;
+      tabs[i].classList.toggle("active", onTab);
+      tabs[i].setAttribute("aria-pressed", onTab ? "true" : "false");
+    }
+    // 第二栏只留当前口径的账户盈亏，并把栅格切成单列占满宽度
+    $("pnl-spot").hidden = !spot;
+    $("pnl-swap").hidden = spot;
+    $("pnl-strip").classList.add("single");
+    // 运行控制只展示该市场的表单：市场字段由上方统一决定（隐藏但保留取值链路），
+    // 现货没有杠杆、也没有做空选项（applyMarketUi 里处理）。
+    $("f-market").value = mkt;
+    $("field-market").hidden = true;
+    $("field-leverage").hidden = spot;
+    applyMarketUi();
+    applyFeeHint();   // 现货/合约 taker 费率不同，格宽门槛要跟着重算
   }
 
-  function renderPositions(positions) {
-    var body = $("pos-body");
-    clearRows(body);
-    $("pos-count").textContent = positions.length + " 档";
-    if (!positions.length) { emptyRow(body, 4, "暂无持仓"); return; }
-    positions.forEach(function (p) {
-      var tr = document.createElement("tr");
-      tr.appendChild(cell(String(p.level)));
-      tr.appendChild(cell(fmtNum(p.entry, 4), "r"));
-      tr.appendChild(cell(fmtNum(p.qty, 3), "r"));
-      tr.appendChild(cell(fmtSigned(p.unrealized, 2), "r " + pnlClass(p.unrealized)));
-      body.appendChild(tr);
+  function setMarketScope(mkt) {
+    if (mkt !== "spot" && mkt !== "swap") { return; }
+    if (state.running) { toast("运行中不能切换现货/合约口径，请先停止", "error"); return; }
+    state.market = mkt;
+    applyMarketScope();
+    // 全部用缓存重绘：行情栏、盈亏、实例、档位、成交，不等下一轮刷新
+    renderTickers(state.tickers);
+    renderPnlStrip(state.multi);
+    renderInstances(state.multi);
+    syncInstanceSelects();
+    renderInstanceGrid();
+    renderInstanceTrades();
+    // 口径切换是显式低频动作，直接落库，不走 600ms 防抖以免和下一轮刷新抢时序
+    saveProfile();
+  }
+
+  function renderTickers(data) {
+    state.tickers = data || {};
+    var box = $("ticker-row");
+    clearRows(box);
+    var mkt = state.market;
+    var markets = state.tickers.markets || {};
+    var rows = markets[mkt];
+    // 兼容尚未更新的后端：旧的 rows 是合约优先的混合视图
+    if (!rows && mkt === "swap") { rows = state.tickers.rows || []; }
+    rows = rows || [];
+    var name = mkt === "spot" ? "现货" : "合约";
+    setText("ticker-time", rows.length
+      ? (name + "口径 · " + (data.stale ? "行情可能过期 · " : "") +
+         (data.ts ? new Date(data.ts * 1000).toLocaleTimeString("zh-CN") : "") + " 更新")
+      : (data.error ? "行情异常：" + String(data.error).slice(0, 50) : "加载中…"));
+    if (!rows.length) {
+      var hint = document.createElement("span");
+      hint.className = "muted small";
+      hint.textContent = data.error ? "无" : (name + "口径暂无可用行情");
+      box.appendChild(hint);
+      return;
+    }
+    rows.forEach(function (r) {
+      var item = document.createElement("div");
+      item.className = "ticker-item";
+      var coin = document.createElement("span");
+      coin.className = "ticker-coin";
+      // 旧后端混合 rows 里可能混入另一市场价，标清楚避免口径误读
+      var tag = r.market && r.market !== mkt
+        ? " · " + (r.market === "spot" ? "现货价" : "合约价") : "";
+      coin.textContent = r.coin + tag;
+      var price = document.createElement("b");
+      price.className = "ticker-price num";
+      price.textContent = fmtNum(r.last, r.last >= 100 ? 2 : 4);
+      var chg = document.createElement("span");
+      chg.className = "ticker-chg " + pnlClass(r.pct);
+      chg.textContent = fmtSigned(r.pct, 2) + "%";
+      item.appendChild(coin);
+      item.appendChild(price);
+      item.appendChild(chg);
+      box.appendChild(item);
     });
   }
 
-  function renderGrid(grid, price) {
+  // 第二栏：现货 / 合约账户盈亏。优先用 MySQL 里的实例汇总；
+  // 没有落库实例时，回退到当前单实例的本地账本，避免页面一直显示 0。
+  function renderPnlStrip(multi) {
+    var rows = multi.instances || [];
+    ["spot", "swap"].forEach(function (mkt) {
+      var list = rows.filter(function (r) { return r.market === mkt; });
+      var real = 0, unreal = 0, net = 0, levels = 0, closes = 0, running = 0;
+      list.forEach(function (r) {
+        real += Number(r.realized_pnl) || 0;
+        unreal += Number(r.unrealized_pnl) || 0;
+        net += Number(r.net_pnl) || 0;
+        levels += Number(r.open_levels) || 0;
+        closes += Number(r.close_cnt) || 0;
+        if (r.status === "running") { running++; }
+      });
+      var meta = list.length ? (list.length + " 个实例 · 运行 " + running + " 路") : "无实例";
+      if (!list.length && state.stateData && state.stateData.run.running
+          && state.stateData.profile.market === mkt) {
+        var acc = state.stateData.account;
+        real = Number(acc.realized) || 0;
+        unreal = Number(acc.unrealized) || 0;
+        net = Number(acc.total) || 0;
+        levels = Number(acc.open_levels) || 0;
+        closes = Number(acc.close_count) || 0;
+        meta = "单实例账本（未落库）";
+      }
+      var pre = mkt === "spot" ? "pnl-spot-" : "pnl-swap-";
+      setText(pre + "real", fmtSigned(real));
+      setText(pre + "unreal", fmtSigned(unreal));
+      setText(pre + "net", fmtSigned(net));
+      setText(pre + "counts", levels + " 档 / " + closes + " 笔");
+      setText(pre + "meta", meta);
+      ["real", "unreal", "net"].forEach(function (k) {
+        var el = $(pre + k);
+        if (el) {
+          var v = k === "real" ? real : (k === "unreal" ? unreal : net);
+          el.className = (k === "net" ? "big num " : "num ") + pnlClass(v);
+        }
+      });
+      var badge = $("tip-" + (mkt === "spot" ? "spot" : "swap") + "-state");
+      if (badge) { badge.textContent = running ? (running + " 路运行中") : "未运行"; }
+    });
+  }
+
+  function renderLogs(logs) {
+    $("log").textContent = logs.length ? logs.join("\n") : "（暂无日志）";
+  }
+
+  /* ----------------------------- 渲染：运行实例 / 档位 / 成交 ----------------------------- */
+
+  function instanceLabel(r) {
+    return r.coin + "/USDT · " + (r.market === "spot" ? "现货" : "合约")
+      + (r.direction === "short" ? " · 做空" : " · 做多");
+  }
+
+  function renderInstances(multi) {
+    var rows = (multi.instances || []).filter(function (r) {
+      return (r.status === "running" || r.status === "starting")
+        && r.market === state.market;   // 只展示当前口径的运行实例
+    });
+    var cards = rows.map(function (r) {
+      return {
+        id: String(r.id),
+        coin: r.base_asset,
+        market: r.market,
+        direction: r.direction,
+        label: instanceLabel({ coin: r.base_asset, market: r.market, direction: r.direction }),
+        status: r.status,
+        mode: r.mode_label || "",
+        pid: r.pid,
+        price: Number(r.price) || 0,
+        realized: Number(r.realized_pnl) || 0,
+        unrealized: Number(r.unrealized_pnl) || 0,
+        levels: Number(r.open_levels) || 0,
+        maxLevels: Number(r.max_levels) || 0
+      };
+    });
+    // 没落库但单实例确实在跑：也给一张卡，避免左侧一直写「无」。
+    if (!cards.length && state.stateData && state.stateData.run.running
+        && state.stateData.profile.market === state.market) {
+      var p = state.stateData.profile, a = state.stateData.account;
+      cards.push({
+        id: "local", coin: coinOf(p.symbol), market: p.market, direction: p.direction,
+        label: instanceLabel({ coin: coinOf(p.symbol), market: p.market, direction: p.direction }),
+        status: "running", mode: state.stateData.mode_label,
+        pid: state.stateData.run.pid, price: Number(state.stateData.price.last) || 0,
+        realized: Number(a.realized) || 0, unrealized: Number(a.unrealized) || 0,
+        levels: Number(a.open_levels) || 0, maxLevels: Number(a.max_levels) || 0
+      });
+    }
+    state.instances = cards;
+    setText("instance-hint", (state.market === "spot" ? "现货" : "合约") + " · "
+      + (cards.length ? (cards.length + " 路运行中") : "无实例"));
+
+    var box = $("instance-list");
+    clearRows(box);
+    if (!cards.length) {
+      var p2 = document.createElement("p");
+      p2.className = "empty-text";
+      p2.textContent = "无";
+      box.appendChild(p2);
+      return;
+    }
+    cards.forEach(function (c) {
+      var card = document.createElement("div");
+      card.className = "instance-card";
+      card.setAttribute("role", "button");
+      card.tabIndex = 0;
+
+      var head = document.createElement("div");
+      head.className = "instance-head";
+      var name = document.createElement("strong");
+      name.textContent = c.label;
+      var tag = document.createElement("span");
+      tag.className = "tag " + (c.market === "spot" ? "open" : "near");
+      tag.textContent = c.market === "spot" ? "现货" : "合约";
+      head.appendChild(name);
+      head.appendChild(tag);
+      card.appendChild(head);
+
+      var meta = document.createElement("div");
+      meta.className = "instance-meta";
+      meta.textContent = (c.mode || c.status) + " · PID " + (c.pid || "—")
+        + " · 最新价 " + fmtNum(c.price, c.price >= 100 ? 2 : 4);
+      card.appendChild(meta);
+
+      var nums = document.createElement("div");
+      nums.className = "instance-nums";
+      var s1 = document.createElement("span");
+      s1.className = pnlClass(c.realized);
+      s1.textContent = "已实现 " + fmtSigned(c.realized, 2) + "U";
+      var s2 = document.createElement("span");
+      s2.className = pnlClass(c.unrealized);
+      s2.textContent = "浮盈 " + fmtSigned(c.unrealized, 2) + "U";
+      var s3 = document.createElement("span");
+      s3.textContent = "持仓 " + c.levels + "/" + c.maxLevels + " 档";
+      nums.appendChild(s1); nums.appendChild(s2); nums.appendChild(s3);
+      card.appendChild(nums);
+
+      function pick() {
+        ["sel-grid-instance", "sel-trade-instance"].forEach(function (id) {
+          $(id).value = c.id;
+        });
+        renderInstanceGrid();
+        renderInstanceTrades();
+      }
+      card.addEventListener("click", pick);
+      card.addEventListener("keydown", function (evt) {
+        if (evt.key === "Enter" || evt.key === " ") { evt.preventDefault(); pick(); }
+      });
+      box.appendChild(card);
+    });
+  }
+
+  function syncInstanceSelects() {
+    ["sel-grid-instance", "sel-trade-instance"].forEach(function (id) {
+      var sel = $(id);
+      var keep = sel.value;
+      clearRows(sel);
+      if (!state.instances.length) {
+        var none = document.createElement("option");
+        none.value = "";
+        none.textContent = "无";
+        sel.appendChild(none);
+        sel.value = "";
+        return;
+      }
+      state.instances.forEach(function (c) {
+        var op = document.createElement("option");
+        op.value = c.id;
+        op.textContent = c.label;
+        sel.appendChild(op);
+      });
+      sel.value = state.instances.some(function (c) { return c.id === keep; })
+        ? keep : state.instances[0].id;
+    });
+  }
+
+  function renderInstanceGrid() {
     var body = $("grid-body");
     clearRows(body);
-    if (!grid.rows.length) { emptyRow(body, 3, "等待行情…"); return; }
+    var id = $("sel-grid-instance").value;
+    var ladder = state.ladders[id];
+    if (!id || !ladder || !ladder.rows || !ladder.rows.length) {
+      emptyRow(body, 3, "无");
+      setText("grid-hint", state.instances.length ? "该实例暂无档位数据" : "无运行实例");
+      return;
+    }
+    setText("grid-hint", "共 " + ladder.rows.length + " 档 · 实例价 " +
+      fmtNum(ladder.price, ladder.price >= 100 ? 2 : 4));
+    renderGridRows(ladder.rows, ladder.price);
+  }
 
-    // 「当前价所在档」= 价格最接近的那一档；只在可视范围附近打标，
-    // 否则 101 行里高亮一行也没人看得见（配合下面自动滚动）
-    var nearest = 0;
-    var best = Infinity;
-    grid.rows.forEach(function (row, idx) {
+  function renderGridRows(rows, price) {
+    var body = $("grid-body");
+    var nearest = 0, best = Infinity;
+    rows.forEach(function (row, idx) {
       var d = Math.abs(row.price - price);
       if (d < best) { best = d; nearest = idx; }
     });
-
     var frag = document.createDocumentFragment();
-    grid.rows.forEach(function (row, idx) {
+    rows.forEach(function (row, idx) {
       var tr = document.createElement("tr");
       var isNear = idx === nearest;
-      // 持仓优先上色（红色更该被看到），但「现价」这个信息不能因此消失，
-      // 否则价格正好落在有仓的档上时，用户看不出当前价在哪一格。
       if (row.held) { tr.className = "held"; }
       else if (isNear) { tr.className = "near"; }
-
       tr.appendChild(cell(String(row.i)));
       tr.appendChild(cell(fmtNum(row.price, 4), "r"));
-
       var stTd = document.createElement("td");
       stTd.className = "r";
       if (row.held) {
@@ -275,37 +613,44 @@
         tagNear.className = "tag near";
         tagNear.textContent = "现价";
         stTd.appendChild(tagNear);
-      } else if (idx === grid.rows.length - 1) {
-        var tagTop = document.createElement("span");
-        tagTop.className = "tag";
-        tagTop.textContent = "上限";
-        stTd.appendChild(tagTop);
       }
       tr.appendChild(stTd);
       frag.appendChild(tr);
     });
     body.appendChild(frag);
-
-    // 只在「现价档变化」时滚一次，且只滚表格容器：
-    //   scrollIntoView 会连带把整个页面滚下去，用户手指刚滑到别处就被弹回来。
     if (state.lastNearest !== nearest) {
       state.lastNearest = nearest;
       var row = body.children[nearest];
-      var box = body.closest(".scroll");   // tbody 的父节点是 table，再往上才是滚动容器
+      var box = body.closest(".scroll");
       if (row && box) {
         box.scrollTop = row.offsetTop - box.clientHeight / 2 + row.offsetHeight / 2;
       }
     }
   }
 
+  function renderInstanceTrades() {
+    var id = $("sel-trade-instance").value;
+    var list = state.multiTrades.filter(function (t) {
+      return String(t.instance_id) === id;
+    });
+    // 单实例本地账本：没有 DB 实例时用它兜底，字段名先归一化
+    if (!list.length && id === "local" && state.stateData) {
+      list = state.stateData.trades.map(function (t) {
+        return { ts: t.ts, action: t.action, direction: t.direction,
+                 entry: t.entry, price: t.price, qty: t.qty, pnl: t.pnl };
+      });
+    }
+    setText("trade-hint", list.length ? ("最近 " + list.length + " 笔") : "无");
+    renderTrades(list);
+  }
+
   function renderTrades(trades) {
     var body = $("trade-body");
     clearRows(body);
-    if (!trades.length) { emptyRow(body, 6, "暂无成交"); return; }
+    if (!trades.length) { emptyRow(body, 6, "无"); return; }
     trades.forEach(function (t) {
       var tr = document.createElement("tr");
-      tr.appendChild(cell((t.ts || "").slice(5)));
-
+      tr.appendChild(cell(String(t.ts || "").slice(5, 19)));
       var act = document.createElement("td");
       var tag = document.createElement("span");
       tag.className = "tag " + (t.action === "open" ? "open" : "close");
@@ -314,9 +659,6 @@
         : (t.direction === "short" ? "平空" : "平多");
       act.appendChild(tag);
       tr.appendChild(act);
-
-      // 平仓行要同时看到「买在哪、卖在哪」，只给一个成交价没法判断这格赚亏；
-      // 开仓行的开仓价就是成交价，留空更清楚。
       tr.appendChild(cell(t.action === "close" && t.entry ? fmtNum(t.entry, 4) : "—", "r"));
       tr.appendChild(cell(fmtNum(t.price, 4), "r"));
       tr.appendChild(cell(fmtNum(t.qty, 3), "r"));
@@ -328,20 +670,40 @@
     });
   }
 
-  function renderLogs(logs) {
-    // 日志可能包含任意字符；用 textContent 一次性写入，天然免疫注入
-    $("log").textContent = logs.length ? logs.join("\n") : "（暂无日志）";
+  // 把 /api/multi 的数据结构摊平给三个面板共用
+  function renderBoard(multi, tickers) {
+    multi = multi || {};
+    state.multi = multi;
+    applyMarketScope();
+    state.ladders = multi.ladders || {};
+    state.multiTrades = (multi.trades || []).map(function (t) {
+      return {
+        instance_id: t.instance_id, ts: t.trade_ts, action: t.action,
+        direction: t.direction, entry: t.entry_price, price: t.price,
+        qty: t.qty, pnl: t.pnl
+      };
+    });
+    renderPnlStrip(multi);
+    renderInstances(multi);
+    syncInstanceSelects();
+    renderInstanceGrid();
+    renderInstanceTrades();
+    renderTickers(tickers || {});
   }
 
+  /* ----------------------------- 表单 ----------------------------- */
+
   function fillForm(profile) {
-    // 只在「首次加载」或「未在编辑」时回填，否则每 2 秒刷新会把正在输入的
-    // 数字冲掉（用户正在改单格金额，刚敲一半就被覆盖）
     if (state.editing || state.filled) { return; }
+    // 口径跟着 profile 走：刷新页面后仍停在上次切换的市场
+    state.market = profile.market === "spot" ? "spot" : "swap";
+    filterModeOptions(workspaceKey(profile.mode));
     $("f-market").value = profile.market || "swap";
     $("f-coin").value = String(profile.symbol || "SOL/USDT").split(":")[0].split("/")[0];
     $("f-direction").value = profile.direction;
     $("f-exchange").value = profile.exchange || "binance";
     $("f-mode").value = profile.mode;
+    state.lastMode = profile.mode;
     $("f-notional").value = profile.notional;
     $("f-maxlevels").value = profile.max_levels;
     $("f-gridpct").value = (profile.grid_pct * 100).toFixed(2);
@@ -353,44 +715,12 @@
     $("f-proxy").value = profile.proxy || "";
     $("f-bttf").value = profile.bt_timeframe || "1h";
     $("f-btlimit").value = profile.bt_limit || 1500;
-    restoreMultiChoices(profile);
     applyMarketUi();
     applyModeUi();
-    applyFeeHint();
+    applyMarketScope();
     state.filled = true;
   }
 
-  // 现货：隐藏杠杆（1:1 全额，填了也不会生效）、禁用做空
-  function applyMarketUi() {
-    var spot = $("f-market").value === "spot";
-    var lev = $("f-leverage");
-    if (lev) {
-      lev.disabled = spot || state.running;
-      lev.closest(".field").style.opacity = spot ? "0.45" : "1";
-    }
-    var opt = $("f-direction").querySelector('option[value="short"]');
-    if (opt) {
-      opt.disabled = spot;
-      if (spot && $("f-direction").value === "short") { $("f-direction").value = "long"; }
-    }
-  }
-
-  // 回测模式：不出「启动」，出「运行回测」，并展开回测面板
-  function applyModeUi() {
-    var bt = $("f-mode").value === "backtest";
-    $("bt-panel").classList.toggle("hidden", !bt);
-    $("bt-btn").hidden = !bt;
-    $("start-btn").hidden = bt;
-    $("stop-btn").hidden = bt && !state.running;
-    $("flatten-btn").disabled = bt;
-    $("ctl-note").textContent = bt
-      ? "回测模式不会启动交易进程，也不会下单；点「运行回测」拉 K 线并跑一遍。"
-      : "参数改动会自动保存，启动时生效。测试网实盘用的是假钱，可放心验证下单链路。";
-  }
-
-  // 把「币种 + 市场」拼成 ccxt 符号：合约带结算币冒号，现货不带。
-  // 用户可能直接输入 "BTC/USDT" 甚至 "BTC/USDT:USDT"，这里统一洗一遍，
-  // 否则后端收到五花八门的写法，账本文件名和命令行参数都会跟着乱。
   function buildSymbol(coin, market) {
     var raw = String(coin || "").trim().toUpperCase().replace(/\s+/g, "");
     if (!raw) { raw = "SOL"; }
@@ -426,19 +756,24 @@
   function refresh() {
     return api("/api/state").then(function (data) {
       showApp();
+      // /api/state 对已登录会话补发 csrf，刷新页面后写操作才不会 403
+      if (data.csrf) { state.csrf = data.csrf; }
+      state.stateData = data;
       renderRun(data.run, data.mode_label);
       renderPrice(data.price, data.grid);
-      renderCards(data.account);
-      renderPositions(data.positions);
-      renderGrid(data.grid, data.price.last);
-      renderTrades(data.trades);
       renderLogs(data.logs);
       fillForm(data.profile);
       renderTp(data.tp, data.account);
       setText("server-time", "服务器时间 " + data.server_time);
-      setText("coin-label", coinOf(data.profile.symbol) + " 最新价");
+      setText("coin-label", coinOf(data.profile.symbol));
       state.lastProfile = data.profile;
-      refreshMulti();
+      // 看板两个数据源独立：任一个挂了都不该拖垮主状态页
+      return Promise.all([
+        api("/api/multi").catch(function () { return {}; }),
+        api("/api/tickers").catch(function () { return {}; })
+      ]);
+    }).then(function (res) {
+      renderBoard(res[0] || {}, res[1] || {});
     }).catch(function (err) {
       if (err && err.message) { toast(err.message, "error"); }
     });
@@ -448,8 +783,6 @@
     return String(symbol || "SOL/USDT").split(":")[0].split("/")[0];
   }
 
-  // 分段止盈状态：把「配置」和「已触发的级别」并排显示。
-  // 用户最需要知道的是「下一级还有多远」，所以把当前整体浮盈率也带上。
   function renderTp(tp, account) {
     if (!tp || !tp.ladder) { setText("tp-status", ""); return; }
     var parts = tp.ladder.split(",").map(function (seg, i) {
@@ -464,7 +797,6 @@
   function startTimer() {
     if (state.timer) { clearInterval(state.timer); }
     state.timer = setInterval(function () {
-      // 标签页在后台时不轮询：省掉无意义的请求，也避免切回来时看到一堆旧数据闪烁
       if (!document.hidden) { refresh(); }
     }, state.period);
   }
@@ -480,10 +812,8 @@
 
   var saveTimer = null;
   function scheduleSave() {
-    // 运行中不改参数：子进程已经按启动时的参数在跑，此时保存只会让人误以为已生效
     if (state.running) { return; }
     if (saveTimer) { clearTimeout(saveTimer); }
-    // 防抖：数字框每敲一个字符就发一次请求既浪费又容易竞态
     saveTimer = setTimeout(saveProfile, 600);
   }
 
@@ -497,13 +827,73 @@
     el.addEventListener("change", scheduleSave);
   });
 
-  // 市场/模式切换要立刻改界面（不能等 2 秒轮询后的回填）
   $("f-market").addEventListener("change", applyMarketUi);
-  $("f-mode").addEventListener("change", applyModeUi);
+  $("f-bttf").addEventListener("change", applyBtRangeHint);
+  $("f-btlimit").addEventListener("input", applyBtRangeHint);
+  ["sel-grid-instance", "sel-trade-instance"].forEach(function (id) {
+    $(id).addEventListener("change", function () {
+      if (id === "sel-grid-instance") { renderInstanceGrid(); }
+      else { renderInstanceTrades(); }
+    });
+  });
+  $("f-mode").addEventListener("change", function () {
+    var v = $("f-mode").value;
+    // 只在「刚切进回测」时提醒一次；applyModeUi 每 2 秒会被 refresh 调一次，
+    // toast 放那里会一直弹。
+    if (v === "backtest" && state.lastMode !== "backtest") {
+      toast("已切到 K 线回测：请先选定回测时间段（K 线周期 × 根数），再点「运行回测」", "warn");
+    }
+    state.lastMode = v;
+    applyModeUi();
+  });
+
+  // 左侧工作区导航：先把模式下拉过滤到该工作区，再改值并复用已有 change 链路。
+  // 主网默认落 main-dry：切工作区不该顺手把真实下单打开。
+  (function bindWorkspaceNav() {
+    var items = document.querySelectorAll(".sidebar .nav-item");
+    for (var i = 0; i < items.length; i++) {
+      (function (item) {
+        function activate() {
+          if (state.running) { toast("运行中不能切换工作区，请先停止", "error"); return; }
+          var sel = $("f-mode");
+          filterModeOptions(item.dataset.workspace);
+          sel.value = item.dataset.mode;
+          // 总是派发 change：filterModeOptions 可能已经把值设成该工作区的默认
+          // 模式（回测只有一项，值天然相等），提前 return 会漏掉「切进回测」的
+          // 提醒，也不会把 mode 存进 profile —— 刷新后侧栏又会跳回上一个工作区。
+          sel.dispatchEvent(new Event("change"));
+        }
+        item.addEventListener("click", activate);
+        item.addEventListener("keydown", function (evt) {
+          if (evt.key === "Enter" || evt.key === " ") {
+            evt.preventDefault();
+            activate();
+          }
+        });
+      })(items[i]);
+    }
+  })();
+
+  // 上方现货/合约切换：tips 卡（role=button）与行情栏分段按钮一起绑，
+  // 都走 setMarketScope，保证两处高亮与整页口径永远一致。
+  (function bindTickerMarket() {
+    var els = document.querySelectorAll("[data-ticker-market]");
+    for (var i = 0; i < els.length; i++) {
+      (function (el) {
+        el.addEventListener("click", function () { setMarketScope(el.dataset.tickerMarket); });
+        if (el.tagName !== "BUTTON") {   // 原生 button 的 Enter/Space 已会触发 click
+          el.addEventListener("keydown", function (evt) {
+            if (evt.key === "Enter" || evt.key === " ") {
+              evt.preventDefault();
+              setMarketScope(el.dataset.tickerMarket);
+            }
+          });
+        }
+      })(els[i]);
+    }
+  })();
 
   $("start-btn").addEventListener("click", function () {
-    // 按钮此时大概率已经是 disabled 的，这里再挡一次：
-    // 键盘回车、脚本触发都能绕过 disabled 的视觉状态，兜底交给这里。
     if (!state.feeOk) {
       toast("格宽低于往返手续费，每格成交都是净亏，不能启动", "error");
       return;
@@ -518,7 +908,6 @@
         ? "\n注意：这是实盘模式，会产生真实委托。"
         : "\n模拟盘：只拉真实行情，不下单。");
     if (!window.confirm(warn)) { return; }
-
     state.busy = true;
     $("start-btn").disabled = true;
     api("/api/control", { method: "POST", body: { action: "start", params: params } })
@@ -551,7 +940,6 @@
         "将直接按状态文件调平仓脚本（" + (params.mode.indexOf("live") >= 0 ? "实盘" : "模拟盘") + "）。\n" +
         "确定继续？";
     if (!window.confirm(msg)) { return; }
-
     state.busy = true;
     $("flatten-btn").disabled = true;
     api("/api/flatten", {
@@ -559,10 +947,7 @@
       body: { confirm: "FLATTEN", params: params }
     }).then(function (res) {
       toast(res.msg || "平仓指令已发送", "ok");
-      if (res.path === "signal") {
-        // 信号是异步的：等机器人下一个 tick 处理完再刷新才看得到变化
-        setTimeout(refresh, 2600);
-      }
+      if (res.path === "signal") { setTimeout(refresh, 2600); }
     }).catch(function (err) {
       toast("平仓失败：" + err.message, "error");
     }).then(function () {
@@ -604,7 +989,6 @@
     setText("bt-summary", "价格 " + fmtNum(data.first_price, 4) + " → " +
       fmtNum(data.last_price, 4) + "（" +
       fmtSigned((data.last_price / data.first_price - 1) * 100, 2) + "%）　结果目录 " + data.dir);
-
     var body = $("bt-body");
     clearRows(body);
     if (!data.results.length) { emptyRow(body, 8, "没有结果"); return; }
@@ -624,217 +1008,13 @@
 
   $("bt-btn").addEventListener("click", runBacktest);
 
-
-  /* ----------------------------- 多币种并发 ----------------------------- */
-
-  function checkedValues(containerId) {
-    var box = $(containerId);
-    if (!box) { return []; }
-    return Array.prototype.slice.call(box.querySelectorAll("input[type=checkbox]"))
-      .filter(function (el) { return el.checked; })
-      .map(function (el) { return el.value; });
-  }
-
-  function restoreMultiChoices(profile) {
-    // 勾选状态本身存在 profile 里（multi_symbols / multi_markets），
-    // 这样换设备打开控制台，看到的还是上次的勾选，不用重新点一遍。
-    var coins = String(profile.multi_symbols || "SOL,BTC,ETH,HYPE,BNB").split(",");
-    var markets = String(profile.multi_markets || "swap,spot").split(",");
-    Array.prototype.forEach.call($("m-coins").querySelectorAll("input"), function (el) {
-      el.checked = coins.indexOf(el.value) >= 0;
-    });
-    Array.prototype.forEach.call($("m-markets").querySelectorAll("input"), function (el) {
-      el.checked = markets.indexOf(el.value) >= 0;
-    });
-    applyMultiUi();
-  }
-
-  // 现货不能做空：方向选 short 时把「现货」芯片禁用并取消勾选。
-  // 不这样做的话，用户会看到自己勾了现货、实际只起来合约那几路。
-  function applyMultiUi() {
-    var short = $("f-direction").value === "short";
-    var spot = $("m-markets").querySelector('input[value="spot"]');
-    if (spot) {
-      spot.disabled = short;
-      if (short) { spot.checked = false; }
-      spot.closest(".chip").title = short ? "现货没有借币通道，不能做空" : "";
-    }
-  }
-
-  function multiParams() {
-    var coins = checkedValues("m-coins");
-    var markets = checkedValues("m-markets");
-    var params = readForm();
-    if (params.direction === "short") {
-      markets = markets.filter(function (m) { return m === "swap"; });
-    }
-    params.multi_symbols = coins.join(",");
-    params.multi_markets = markets.join(",");
-    // 单实例那套校验要求 market 与 symbol 自洽；多币种面板用第一个市场占位，
-    // 真正跑哪些组合由 multi_symbols × multi_markets 决定。
-    params.market = markets[0] || "swap";
-    params.symbol = buildSymbol(coins[0] || "SOL", params.market);
-    return params;
-  }
-
-  function refreshMulti() {
-    return api("/api/multi").then(function (data) {
-      renderMulti(data);
-    }).catch(function () {
-      // 数据库挂了不该每 2 秒弹一次 toast；只更新指示灯
-      var badge = $("multi-db");
-      if (badge) {
-        badge.className = "badge warn";
-        badge.textContent = "MySQL 查询失败";
-      }
-    });
-  }
-
-  var MULTI_STATUS = {
-    running: "运行中", starting: "启动中", stopped: "已停止",
-    error: "异常", restarting: "重启中",
-    // 心跳超过 3 分钟没更新：数据库里那条 "running" 是硬杀留下的残影，
-    // 实际进程已经不在交易了。单独一个状态，免的页面谎报「运行中」。
-    stale: "心跳超时"
-  };
-
-  function renderMulti(data) {
-    var mgr = data.manager || {};
-    var db = data.db || {};
-    var rows = data.instances || [];
-    var agg = data.aggregate || {};
-
-    setText("multi-hint", mgr.running
-      ? ("运行中 · 管理器 PID " + mgr.pid)
-      : "未运行");
-
-    var badge = $("multi-db");
-    if (badge) {
-      if (db.enabled && !db.error) {
-        badge.className = "badge ok";
-        badge.textContent = "MySQL " + (db.dsn || "已连接");
-      } else if (db.enabled) {
-        badge.className = "badge warn";
-        badge.textContent = "MySQL 连接失败";
-      } else {
-        badge.className = "badge warn";
-        badge.textContent = "MySQL 未配置";
-      }
-      badge.title = db.error || "";
-    }
-
-    var running = Number(agg.running || 0);
-    var total = Number(agg.instances || rows.length || 0);
-    setText("multi-summary", total
-      ? ("实例 " + total + "（运行 " + running + "）"
-        + " · 已实现 " + fmtSigned(agg.realized, 2) + "U"
-        + " · 浮盈 " + fmtSigned(agg.unrealized, 2) + "U"
-        + " · 合计 " + fmtSigned(agg.net_pnl, 2) + "U"
-        + " · 平仓 " + Number(agg.closes || 0) + " 笔")
-      : "—");
-
-    var body = $("multi-body");
-    clearRows(body);
-    if (!rows.length) {
-      emptyRow(body, 11, db.enabled
-        ? "数据库里还没有实例记录（启动后约 3 秒出现第一行）"
-        : "未配置 MySQL：设置 SOLGRID_MYSQL_DSN 后重启控制台，才能看到多实例明细");
-      return;
-    }
-
-    rows.slice().sort(function (a, b) {
-      if (a.base_asset === b.base_asset) { return a.market < b.market ? -1 : 1; }
-      return a.base_asset < b.base_asset ? -1 : 1;
-    }).forEach(function (r) {
-      var tr = document.createElement("tr");
-      tr.appendChild(cell(r.base_asset + "/USDT"));
-
-      var mkt = document.createElement("td");
-      var tag = document.createElement("span");
-      tag.className = "tag";
-      tag.textContent = r.market === "swap" ? "合约 " + (r.leverage || 1) + "x" : "现货";
-      mkt.appendChild(tag);
-      tr.appendChild(mkt);
-
-      tr.appendChild(cell(r.direction === "short" ? "做空" : "做多"));
-      tr.appendChild(cell(MULTI_STATUS[r.status] || r.status || "—"));
-      tr.appendChild(cell(fmtNum(r.price, r.price >= 100 ? 2 : 4), "r"));
-      tr.appendChild(cell(Number(r.open_levels || 0) + "/" + Number(r.max_levels || 0), "r"));
-      tr.appendChild(cell(fmtSigned(r.realized_pnl, 2), "r " + pnlClass(r.realized_pnl)));
-      tr.appendChild(cell(fmtSigned(r.unrealized_pnl, 2), "r " + pnlClass(r.unrealized_pnl)));
-      tr.appendChild(cell(fmtSigned(r.net_pnl, 2), "r " + pnlClass(r.net_pnl)));
-      tr.appendChild(cell(String(Number(r.close_cnt || 0)), "r"));
-      tr.appendChild(cell(String(r.last_heartbeat || "—").slice(11, 19)));
-      body.appendChild(tr);
-    });
-  }
-
-  $("multi-start").addEventListener("click", function () {
-    if (!state.feeOk) {
-      toast("格宽低于往返手续费，每格成交都是净亏，不能启动", "error");
-      return;
-    }
-    var params = multiParams();
-    var coins = params.multi_symbols ? params.multi_symbols.split(",") : [];
-    var markets = params.multi_markets ? params.multi_markets.split(",") : [];
-    if (!coins.length || !markets.length) {
-      toast("至少勾选一个币种和一个市场", "error");
-      return;
-    }
-    var modeText = $("f-mode").selectedOptions[0].textContent;
-    var warn = "以「" + modeText + "」启动 " + coins.length + " 币种 × "
-      + markets.length + " 市场 = " + (coins.length * markets.length) + " 路实例？\n\n"
-      + "币种：" + coins.join(" / ") + "\n"
-      + "市场：" + markets.map(function (m) { return m === "swap" ? "合约" : "现货"; }).join(" / ") + "\n"
-      + "每路 " + params.notional + "U × 最多 " + params.max_levels + " 档 = 单路最大敞口 "
-      + (params.notional * params.max_levels).toFixed(0) + "U\n\n"
-      + "每一路都是独立子进程，停止时统一优雅退出。";
-    if (!window.confirm(warn)) { return; }
-
-    $("multi-start").disabled = true;
-    api("/api/multi/control", { method: "POST", body: { action: "start", params: params } })
-      .then(function (res) {
-        toast("已拉起 " + res.expected + " 路实例（PID " + res.pid + "）");
-      })
-      .catch(function (err) { toast("启动失败：" + err.message, "error"); })
-      .then(function () { applyFeeHint(); refreshMulti(); });
-  });
-
-  $("multi-stop").addEventListener("click", function () {
-    if (!window.confirm("停止全部并发实例？\n\n会逐路发 SIGTERM，等各自打完汇总、落盘后退出；" +
-      "已有持仓不会自动平掉，下次启动会接着管理。")) { return; }
-    $("multi-stop").disabled = true;
-    api("/api/multi/control", { method: "POST", body: { action: "stop" } })
-      .then(function () { toast("已停止全部实例"); })
-      .catch(function (err) { toast("停止失败：" + err.message, "error"); })
-      .then(function () { $("multi-stop").disabled = false; refreshMulti(); });
-  });
-
-  $("f-direction").addEventListener("change", applyMultiUi);
-
-  // 格宽/单格金额/市场/交易所任何一项变化，都要重算「每格净收益」：
-  // 这四项里每一项都会改变结论（现货费率是合约的 4 倍）。
-  $("f-gridpct").addEventListener("input", applyFeeHint);
-  $("f-notional").addEventListener("input", applyFeeHint);
-  $("f-market").addEventListener("change", applyFeeHint);
-  $("f-exchange").addEventListener("change", loadFees);
-
   /* ------------------------- 格宽 vs 手续费 ------------------------- */
-  // 这两个常量必须与 common.py 的 FEE_FLOOR_RATIO / FEE_COMFORT_RATIO 一致。
-  // 前端只是「提前告诉你会不会被拒绝」，真正的拦截在后端，两边口径一致
-  // 才不会出现「页面是绿的、点下去被拒」。
 
   var FEE_FLOOR = 2;     // 格宽 < 2×单边费率 = 往返成本 > 格宽 = 每格必赔
   var FEE_COMFORT = 3;   // 低于 3× 费率属于偏薄，滑点一吃就没了
-
-  // 请求序号：切换交易所时旧请求可能晚到（币安连不上要等 8 秒超时），
-  // 后到的旧结果会把新交易所的费率覆盖掉——表现成「选了 gate 却显示
-  // binance 的超时错误」。只认最后一次发起的请求。
   var feeSeq = 0;
 
   function loadFees() {
-    // 登录前不查：此时还没有会话，请求必然 401，只会把
-    // 「未登录或会话已过期」写进格宽提示里，看起来像费率功能的故障。
     if (!state.csrf) { return Promise.resolve(); }
     var seq = ++feeSeq;
     var ex = $("f-exchange").value || "binance";
@@ -843,8 +1023,6 @@
       state.fees = data;
       state.feeError = data.error || "";
     }).catch(function (err) {
-      // 取不到费率不该挡住页面：允许启动，真正的判定交给子进程
-      // （它一定拿得到，或明确降级到兜底值）。
       if (seq !== feeSeq) { return; }
       state.fees = null;
       state.feeError = err.message || "接口不可用";
@@ -864,65 +1042,52 @@
   function applyFeeHint() {
     var el = $("fee-hint");
     if (!el) { return; }
-
     var fee = currentFee();
     var gridPct = Number($("f-gridpct").value) / 100;
     var notional = Number($("f-notional").value);
-
     if (!isFinite(gridPct) || gridPct <= 0 || !isFinite(notional) || notional <= 0) {
       el.className = "fee-line";
       el.textContent = "格宽或单格金额无效";
       state.feeOk = false;
       return;
     }
-
     if (fee === null) {
       el.className = "fee-line";
-      // 「取不到」和「正在取」必须分开说：前者要用户换交易所或手填，
-      // 后者只需等一秒。混成一句话会让人一直等一个永远不会来的结果。
       el.textContent = state.feeError
         ? "费率未取到（" + String(state.feeError).slice(0, 60) + "），可换 gate/okx 或等网络恢复；仍可启动，后端会再判一次"
         : "正在取交易所真实费率…";
-      // 没拿到费率时放行：后端还会判一次，不该因为一次网络抖动卡死页面
       state.feeOk = true;
       applyFeeStateUi();
       return;
     }
-
-    var rt = fee * 2;
+    var rt = fee * FEE_FLOOR;
     var per = (gridPct - rt) * notional;
     var ratio = gridPct / fee;
     var bad = gridPct + 1e-12 < rt;
     var thin = !bad && ratio < FEE_COMFORT;
-
     el.className = "fee-line " + (bad ? "bad" : (thin ? "warn" : "ok"));
     el.textContent = "往返 " + (rt * 100).toFixed(3) + "%"
       + " · 每格净 " + (per >= 0 ? "+" : "") + per.toFixed(4) + "U"
       + " · " + ratio.toFixed(1) + "× 费率"
       + (bad ? " · 每格必赔，不能启动"
              : (thin ? " · 偏薄（建议 ≥ " + (fee * FEE_COMFORT * 100).toFixed(2) + "%）" : ""));
-
     state.feeOk = !bad;
     applyFeeStateUi();
   }
 
-  // 单独抽出来：render() 每 2 秒会重设一次按钮 disabled，
-  // 如果这里直接写 disabled，两边会互相覆盖，按钮会在「可点/不可点」之间闪。
   function applyFeeStateUi() {
     var bt = $("f-mode").value === "backtest";
-    if (!bt) {
-      $("start-btn").disabled = state.running || state.busy || !state.feeOk;
-    }
-    var ms = $("multi-start");
-    if (ms) { ms.disabled = !state.feeOk; }
+    if (!bt) { $("start-btn").disabled = state.running || state.busy || !state.feeOk; }
     $("start-btn").title = state.feeOk ? "" : "格宽低于往返手续费，每格成交都是净亏";
   }
 
+  $("f-gridpct").addEventListener("input", applyFeeHint);
+  $("f-notional").addEventListener("input", applyFeeHint);
+  $("f-market").addEventListener("change", applyFeeHint);
+  $("f-exchange").addEventListener("change", loadFees);
+
   /* ----------------------------- 启动 ----------------------------- */
 
-
-  // 先探一次 /api/state：已登录直接进主界面，没登录就显示登录页。
-  // 这样刷新页面不用重新输密码（会话还在）。
   refresh()
     .then(function () { startTimer(); loadFees(); })
     .catch(function () { showLogin(); });
