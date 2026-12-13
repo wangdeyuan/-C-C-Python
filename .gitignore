@@ -1,0 +1,30 @@
+# Python 运行产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# 运行时状态 / 账本 / 日志 / 结果
+state/
+state_*.json
+state_*.jsonl
+logs/
+results/
+cache/
+*.log
+*.out
+data/bt_*.csv
+
+# 本地密钥与环境配置（真实 DSN 只放服务器 dash.env / dsn.txt）
+dash.env
+grid.env
+dsn.txt
+*.env.local
+
+# 打包产物
+*.tar.gz
+*.zip
+
+# 编辑器
+.vscode/
+.idea/

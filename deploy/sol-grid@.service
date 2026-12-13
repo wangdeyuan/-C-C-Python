@@ -1,0 +1,109 @@
+# =============================================================================
+# sol-grid@.service — SOL 单向网格的 systemd 单元（模板）
+# =============================================================================
+#
+# 这是一个「模板单元」，文件名里的 @ 表示可以用不同实例名启动同一个服务：
+#
+#     sudo systemctl start sol-grid@long     # 做多
+#     sudo systemctl start sol-grid@short    # 做空
+#
+# 单元文件里所有 %i 都会被替换成实例名（long / short），
+# 于是状态文件、日志文件自动分开，两条腿互不干扰。
+# 这比复制两份几乎相同的 .service 好维护——改参数只改一个文件。
+#
+# 【安装方式只有一个】
+#     sudo bash deploy/install.sh
+#   它会在安装时把本文件里的 __APP_DIR__ / __APP_USER__ 替换成实际值，
+#   渲染结果写到 <安装目录>/deploy/sol-grid@.service，然后再提示你 cp 到
+#   /etc/systemd/system/。
+#
+# 【不要直接把这个文件 cp 到 /etc/systemd/system/】
+#   里面还有 __APP_DIR__ 这种占位符，直接装上去 systemd 会报
+#   「WorkingDirectory=__APP_DIR__ 不存在」——这类报错看着像路径写错，
+#   实际是「模板没渲染」，很容易查错方向。
+#
+#   ⚠ 本文件里的 __APP_DIR__ 用下划线包起来（不是 systemd 的 @ 或 % 语法），
+#     就是为了让你一眼看出「这是占位符，还没替换」。
+# =============================================================================
+
+[Unit]
+Description=SOL 单向网格策略 (%i)
+Documentation=file://__APP_DIR__/README.md
+
+# 等网络就绪再启动。网格启动第一件事就是拉行情，网络没起来会连续报错；
+# 虽然有重试逻辑不会崩，但日志会被刷一段没意义的错误。
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# 不要用 root 跑交易进程。策略本身不需要任何特权，
+# 用专用账号能把「代码被利用」的损失限制在一个空目录里。
+# 装在家目录时这个账号就是你自己的登录用户（install.sh 从路径推断）。
+User=__APP_USER__
+Group=__APP_USER__
+WorkingDirectory=__APP_DIR__
+
+# API 密钥从环境变量读，文件权限设 600。
+# 前面的减号表示「文件不存在也不报错」，方便先跑模拟盘再补密钥。
+EnvironmentFile=-__APP_DIR__/grid.env
+
+# PYTHONUNBUFFERED: 不缓冲 stdout，否则 journalctl 里会延迟很久才看到输出
+# PYTHONIOENCODING: 防止 LANG=C 环境下中文日志抛 UnicodeEncodeError
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONIOENCODING=utf-8
+
+# 额外命令行参数的「插槽」。
+# 默认空 = 主网实盘，行为与以前完全一致；
+# 在 grid.env 里写一行就能切成测试网，不用改单元文件：
+#     EXTRA_ARGS=--sandbox --state-file __APP_DIR__/state/test_long.json
+# 注意 EXTRA_ARGS 里的 --state-file 出现在下面那行之后，argparse 取「最后一个」，
+# 所以能覆盖前面的主网路径——这样测试网的假仓不会污染主网状态文件。
+Environment=EXTRA_ARGS=
+
+# 注意四个关键参数：
+#   --direction %i     由实例名决定做多还是做空
+#   --state-file %i    两条腿必须用不同状态文件，否则会互相读到对方的持仓
+#   --log-dir          绝对路径，避免日志落到 / 或用户家目录里找不到
+#   $EXTRA_ARGS        必须在最后：systemd 会按空格拆成多个参数追加到命令行
+# 不传 --base-price 时默认是 0 = 自动取启动时最新价，避免沿用示例价 150。
+ExecStart=__APP_DIR__/.venv/bin/python __APP_DIR__/grid_single.py \
+    --direction %i \
+    --state-file __APP_DIR__/state/state_%i.json \
+    --log-dir __APP_DIR__/logs \
+    --log-level INFO \
+    --log-every 20 \
+    $EXTRA_ARGS
+
+# 程序内部已经接管了 SIGTERM：收到后先把状态落盘、打印汇总再退出。
+# 所以这里的 KillSignal 必须是 SIGTERM（默认就是），不要改成 SIGKILL，
+# 否则「已成交未记账」的那一笔会丢。
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# 崩了自动拉起。RestartSec=10 是给交易所接口留一点恢复时间，
+# 避免限频期间疯狂重启、每次都失败。
+Restart=always
+RestartSec=10
+
+# 把 stdout/stderr 也落到文件，和程序自己的日志并存。
+# 程序日志记的是「业务事件」，这里记的是「进程级异常（traceback）」，
+# 排查崩溃时两者都要看。
+StandardOutput=append:__APP_DIR__/logs/stdout_%i.log
+StandardError=append:__APP_DIR__/logs/stderr_%i.log
+
+# 日志文件会一直增长（这两个文件程序自己不管），
+# 建议加一条 logrotate，或者定期 systemctl restart（append 不截断）。
+# 简单做法：/etc/logrotate.d/sol-grid 里配置 weekly + rotate 4。
+
+# 提高文件句柄上限：ccxt 用 aiohttp/requests，长时间运行会积累连接
+LimitNOFILE=65535
+
+# 装在家目录时不要开 ProtectHome：它会把 /home 变成只读，
+# 而状态文件和日志恰恰就在 /home 下面，开了会直接写不进去。
+# （模板里不写这行，需要的话自己按部署位置决定）
+#ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

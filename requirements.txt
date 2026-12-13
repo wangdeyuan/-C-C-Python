@@ -1,0 +1,7 @@
+# 唯一的第三方依赖：ccxt（统一各交易所 API）
+# 回测用标准库 csv，不需要 pandas/numpy
+ccxt>=4.2.0
+
+# MySQL 落库（多币种并发时把成交/持仓/净值写进数据库）
+# 没装也能跑：未配置 SOLGRID_MYSQL_DSN 时落库自动关闭。
+pymysql>=1.0.0

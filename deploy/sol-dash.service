@@ -1,0 +1,67 @@
+# =============================================================================
+# sol-dash.service — 网页控制台的 systemd 单元（模板）
+# =============================================================================
+#
+# 【安装方式】和 sol-grid@.service 一样，必须先让 install.sh 渲染占位符：
+#     sudo bash deploy/install.sh
+#     sudo cp <安装目录>/deploy/sol-dash.service /etc/systemd/system/
+#     sudo systemctl daemon-reload
+#     sudo systemctl enable --now sol-dash
+#     sudo journalctl -u sol-dash -f
+#
+# 访问（服务器只监听本机，从自己电脑开隧道最安全）：
+#     本机执行：ssh -N -L 8787:127.0.0.1:8787 <用户>@<服务器IP>
+#     浏览器开：http://127.0.0.1:8787
+#
+# 【重要】控制台和 sol-grid@.service 不要同时跑：
+#   两者都会连同一个账户下单，等于两个策略抢一个仓位，账目必然错乱。
+#   用控制台就先 `sudo systemctl stop sol-grid@long sol-grid@short`。
+#   而且控制台停止时会一并停止它自己启动的机器人，这点和 sol-grid@ 不同。
+# =============================================================================
+
+[Unit]
+Description=SOL 网格网页控制台
+Documentation=file://__APP_DIR__/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__APP_USER__
+Group=__APP_USER__
+WorkingDirectory=__APP_DIR__
+
+# 密码走独立文件（chmod 600），不放进主 grid.env：
+# 交易密钥和控制台密码泄露的影响面不同，分开存、分开轮换更清楚。
+EnvironmentFile=-__APP_DIR__/dash.env
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONIOENCODING=utf-8
+# 关掉 Python 的 .pyc 写入，避免只读挂载/权限问题导致启动告警
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+# 只监听 127.0.0.1。要外网访问请用上面的 SSH 隧道，
+# 或者前面挂 nginx + HTTPS（并在启动参数里加 --secure-cookie）。
+ExecStart=__APP_DIR__/.venv/bin/python __APP_DIR__/dashboard.py \
+    --host 127.0.0.1 \
+    --port 8787 \
+    --state-dir __APP_DIR__/state \
+    --log-dir __APP_DIR__/logs \
+    --session-ttl 43200
+
+Restart=on-failure
+RestartSec=5
+
+# 控制台本身不需要任何特权；限制一下，少一个被利用的面
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+# 【必须 false】上游模板这里是 ProtectHome=read-only，那种设置在 /opt 下没问题；
+# 本项目的安装目录固定在家目录（/home/<用户>/solgrid，/opt 已被 install.sh 拒绝），
+# 一旦把 /home 设成只读，控制台连 state/ 都写不了，启动即失败——
+# 而且报错是 "Read-only file system"，看起来像磁盘挂了，实际是这一行。
+ProtectHome=false
+
+[Install]
+WantedBy=multi-user.target
